@@ -70,8 +70,9 @@ class Bot:
         self.voice = {"enable": 1, "type": "EN", "vid": "default", "downloads": [{"status": "idle", "progress": 0, "type": "EN", "vid": "default"}]}
         self.voice_works, self.update_works, self.update, self.version = True, True, None, "1.7.8"
         self.scenes = [{"name": "Weeknight", "qcid": "5773", "type": 1, "mid": home.map_id, "content": "1,3,,1,0,30,1,0;1,2,,1,0,30,1,0"}, {"name": "Upstairs only", "qcid": "5469", "type": 1, "mid": "1298761990", "content": "1,0,,1,0,30,0,0"},
-                       {"name": "Patrol", "qcid": "7001", "type": 2, "mid": home.map_id, "content": ""}]
-        self.sched_style, self.sched_before = "", None
+                       {"name": "Patrol", "qcid": "7001", "type": 2, "mid": home.map_id, "content": ""},
+                       {"name": "Old rooms", "qcid": "7002", "type": 1, "state": 1, "mid": home.map_id, "content": "1,9,,1,0,30,1,0"}]
+        self.sched_style, self.sched_before, self.scene_style = "", None, ""
         self.care = {}  # room number to "passes,suction,water"
         self.life = {"brush": [9000, 18000], "sideBrush": [1000, 9000], "heap": [6200, 9000]}
         if self.t20:
@@ -162,8 +163,23 @@ class Bot:
 
     def do_getQuickCommand(self, data):
         if not self.t20: return (*UNSUPPORTED, None)
-        if data != {"type": "1,2"}: return 5, "bad format", None
-        return self.ok({"mid": self.home.map_id, "sort": "", "array": self.scenes})
+        return self.scenes_told(data)
+    def scenes_told(self, data):
+        """One list for each saved map, which is how the official app reads the answer. The map in use need not come first."""
+        if self.scene_style == "refused": return 5, "bad format", None
+        kind = (data or {}).get("type")
+        # ASSUMED, all of these: no T20's answer has been seen. Each is a way it could keep a scenario out of sight.
+        if self.scene_style == "older-type" and kind != "1,2": return self.ok([{"mid": self.home.map_id, "sort": "", "array": []}])  # Doesn't know type 4 and says so with an empty list.
+        if self.scene_style == "bare": return (5, "bad format", None) if kind else self.ok({"mid": self.home.map_id, "sort": "", "array": [s for s in self.scenes if s["mid"] == self.home.map_id]})  # How the official app's camera page asks.
+        if self.scene_style == "flat": return self.ok([s | {"qcid": int(s["qcid"]), "mid": int(s["mid"])} for s in self.scenes])
+        if self.scene_style == "home-only": return self.ok({"list": self.scenes}) if kind == "1,2,3" else self.ok([])  # Only for a question this app has never heard of.
+        if self.scene_style == "no-content": return self.ok([{"mid": self.home.map_id, "array": [{"name": "Weeknight", "qcid": 5773}]}])
+        if self.scene_style == "invalid": return self.ok([{"mid": self.home.map_id, "sort": "", "array": [s for s in self.scenes if s.get("state")]}])
+        if self.scene_style == "elsewhere": return self.ok([{"mid": s["mid"], "sort": "", "array": [s]} for s in self.scenes if s["mid"] != self.home.map_id])
+        if self.scene_style == "none": return self.ok([])
+        if kind not in (("1,2",) if self.scene_style == "old" else ("1,2", "1,2,4")): return 5, "bad format", None
+        kinds = kind.split(","); mids = sorted({s["mid"] for s in self.scenes}, key=lambda m: m == self.home.map_id)
+        return self.ok([{"mid": m, "sort": "", "array": [s for s in self.scenes if s["mid"] == m and str(s["type"]) in kinds]} for m in mids])
     def do_setRelocationState(self, _): return self.ok()
 
     def do_getLifeSpan(self, wanted): return self.ok([{"type": t, "left": self.life[t][0], "total": self.life[t][1]} for t in wanted if t in self.life])
@@ -176,8 +192,8 @@ class Bot:
     def do_getSched(self, _): return (*UNSUPPORTED, None) if self.new_sched else self.ok(self.sched_told())
     def do_getSched_V2(self, data):
         if not self.new_sched: return (*UNSUPPORTED, None)
-        assert data == {"type": 1}, data
-        return self.ok([x | {"content": {"name": x["content"]["name"], "jsonStr": json.dumps(self.nest(json.loads(x["content"]["jsonStr"])))}} for x in self.sched_told()])
+        assert data in ({"type": 1}, {"type": 0}), data  # 0 is what the official app's voice assistant asks.
+        return self.ok([x | {"content": {"name": x["content"]["name"], "jsonStr": json.dumps(self.nest(json.loads(x["content"]["jsonStr"])))}} for x in self.sched_told() if data["type"] == 0 or self.sched_style != "typed" or "qcClean" not in x["content"]["jsonStr"]])
 
     def sched_told(self):
         """ASSUMED ways a real robot may tell a saved schedule back: rooms in its own order, no days for a single run, or late."""
@@ -190,13 +206,19 @@ class Bot:
         return [told(x) for x in self.sched]
 
     @staticmethod
-    def nest(what): return {"content": {"type": what["type"]} | ({"value": what["content"]} if "content" in what else {})}
+    def nest(what):
+        """As captured from schedules made in ECOVACS HOME on an X8: openhab/openhab-addons issue 19198."""
+        if "type" not in what: return what
+        return {"content": {"type": what["type"]} | ({"value": what["content"]} if "content" in what else {}) | ({"name": what["name"]} if "name" in what else {}), "router": "plan"}
 
     def do_setSched_V2(self, data):
         if not self.new_sched: return (*UNSUPPORTED, None)
+        if data["act"] == "del": return self.save_sched(data)
         inner = json.loads(data["content"]["jsonStr"]); what = inner["content"]
-        if set(inner) - {"content", "router"} or set(what) - {"type", "value", "subtype", "areaName"}: return 5, "bad format", None
-        flat = {"type": what["type"]} | ({"content": what["value"]} if "value" in what else {})
+        if set(inner) - {"content", "router"} or set(what) - {"type", "value", "subtype", "areaName", "name"}: return 5, "bad format", None
+        # ASSUMED: every schedule captured from a real robot has this. A T20 said OK to schedules without it and didn't list them.
+        if inner.get("router") != "plan": return self.ok()
+        flat = {"type": what["type"]} | ({"content": what["value"]} if "value" in what else {}) | ({"name": what["name"]} if "name" in what else {})
         return self.save_sched(data | {"content": {"name": data["content"]["name"], "jsonStr": json.dumps(flat)}})
 
     def do_setSched(self, data): return (*UNSUPPORTED, None) if self.new_sched else self.save_sched(data)
@@ -458,7 +480,7 @@ class N20(Bot):
         # As a real T20 does: it also answers for a station, obstacle sensor and voice assistant it doesn't have.
         self.settings = Bot(self.cloud, "x", "p1jij8", "", "", self.home).settings
     def do_getStationState(self, _): return self.ok(self.station_state())
-    def do_getQuickCommand(self, _): return self.ok({"array": []})
+    def do_getQuickCommand(self, data): return self.scenes_told(data)
     def do_clean(self, _): return (*UNSUPPORTED, None)
     def do_getCleanInfo(self, _): return (*UNSUPPORTED, None)
     def do_getCleanInfo_V2(self, _):
@@ -674,7 +696,7 @@ class Cloud:
     def exchange(self, bot, name, payload, phone):
         code, message, answer = bot.run(name, payload.get("body", {}).get("data"))
         reply = {"header": bot.header(), "body": {"code": code, "msg": message} | ({"data": answer} if answer is not None else {})}
-        if not name.startswith("get"):
+        if not name.startswith("get") or phone == "other-phone":
             # Everyone else signed in sees the exchange, as with two phones on one account.
             there = f"{bot.did}/{bot.clazz}/{bot.res}"; rid = uuid.uuid4().hex[:4]
             self.broker.publish(f"iot/p2p/{name}/{bot.owner}/ecouser/{phone}/{there}/q/{rid}/j", json.dumps(payload))
@@ -695,8 +717,11 @@ class Cloud:
         elif part[0] == "missed-clean": self.bots[part[1]].missed()
         elif part[0] == "map-quiet": self.bots[part[1]].map_quiet = int(part[2])
         elif part[0] == "app-release": self.release = part[1]
-        elif part[0] == "scene-sched":  # ASSUMED form of a scenario scheduled in ECOVACS HOME: named like clean_V2 names it. Not seen from a real robot.
-            b = self.bots[part[1]]; b.sched.append({"sid": "9", "enable": 1, "repeat": "0111110", "hour": 20, "minute": 15, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": json.dumps({"type": "qcClean", "content": "5773"})}})
+        elif part[0] == "scene-sched":  # A scenario scheduled in ECOVACS HOME, in the form captured from an X8.
+            b = self.bots[part[1]]; b.sched.append({"sid": "9", "enable": 1, "repeat": "0111110", "hour": 20, "minute": 15, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": json.dumps({"type": "qcClean", "content": "5773", "name": "Weeknight"})}})
+        elif part[0] == "odd-sched": b = self.bots[part[1]]; b.sched.append({"sid": "8", "enable": 0, "repeat": "0000000", "hour": 18, "minute": 45, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": "{}"}})
+        elif part[0] == "sched-state": next(x for x in self.bots[part[1]].sched if x["sid"] == part[2])["state"] = int(part[3])
+        elif part[0] == "scene-style": self.bots[part[1]].scene_style = part[2]
         elif part[0] == "sched-style": self.bots[part[1]].sched_style = part[2]
         elif part[0] == "voice-fails": self.bots[part[1]].voice_works = False
         elif part[0] == "update-ignored": self.bots[part[1]].update_works = False

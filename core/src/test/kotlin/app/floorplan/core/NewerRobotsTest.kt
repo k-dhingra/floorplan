@@ -63,6 +63,41 @@ class NewerRobotsTest {
         val t = service.named("T20 Omni"); val old = t.state.schedules.first { it.id == "2" }
         val edit = assertIs<Outcome.Failed>(service.change(t.id, Change.SaveSchedule(old.copy(enabled = true, hour = 18)))); assertTrue("09:00" in edit.detail && "off" in edit.detail, edit.detail)
         val new = assertIs<Outcome.Failed>(service.change(t.id, Change.SaveSchedule(old.copy(id = "", hour = 5)))); assertTrue("isn't in its list" in new.detail, new.detail)
+        service.named("T20 Omni").state.let { assertTrue("\"hour\":5" in it.scheduleSent!! && "\"sid\"" in it.schedulesRaw!!) }
+    }
+
+    private fun lastPlan() = (json.parseToJsonElement(control("log")) as kotlinx.serialization.json.JsonArray).last { it.text("name") == "setSched_V2" }.let { json.parseToJsonElement(((it as kotlinx.serialization.json.JsonObject)["data"] as kotlinx.serialization.json.JsonObject)["content"].text("jsonStr")!!) }
+
+    /** The same words as schedules captured from real robots. */
+    @Test fun sendsSchedulesInTheFormRobotsKeepThem() = with("yes") { service ->
+        for (name in listOf("T20 Omni", "N20")) {
+            val r = service.named(name); fun now() = service.named(name).state.schedules
+            suspend fun save(s: Schedule) = assertEquals(Outcome.Done, service.change(r.id, Change.SaveSchedule(s)), name)
+            val new = Schedule("", true, 6, 20, List(7) { false }, emptyList())
+            save(new); assertEquals(obj("router" to "plan", "content" to obj("type" to "auto")), lastPlan())
+            save(new.copy(hour = 7, roomIds = listOf(2, 1))); assertEquals(obj("router" to "plan", "content" to obj("type" to "spotArea", "value" to "2,1", "subtype" to "0", "areaName" to "")), lastPlan())
+            val scene = r.state.scenarios.first { it.name == "Weeknight" }
+            save(new.copy(hour = 8, other = OtherClean.of(scene))); assertEquals(obj("router" to "plan", "content" to obj("name" to "Weeknight", "type" to "qcClean", "value" to "5773")), lastPlan())
+            // From a scenario to rooms and back.
+            save(now().first { it.hour == 8 }.copy(other = null, roomIds = listOf(3))); assertEquals(obj("router" to "plan", "content" to obj("type" to "spotArea", "value" to "3", "subtype" to "0", "areaName" to "")), lastPlan())
+            save(now().first { it.hour == 8 }.copy(other = OtherClean.of(scene), roomIds = emptyList())); assertEquals("5773", now().first { it.hour == 8 }.other?.value)
+        }
+        val ozmo = service.named("Ozmo 920"); val scene = service.named("T20 Omni").state.scenarios[0]
+        assertIs<Outcome.Failed>(service.change(ozmo.id, Change.SaveSchedule(Schedule("", true, 6, 20, List(7) { false }, emptyList(), other = OtherClean.of(scene)))))
+    }
+
+    @Test fun findsAScheduleTheRobotFilesElsewhere() = with("yes") { service ->
+        control("sched-style/t20-0001/typed"); val t = service.named("T20 Omni")
+        assertEquals(Outcome.Done, service.change(t.id, Change.SaveSchedule(Schedule("", true, 6, 20, List(7) { false }, emptyList(), other = OtherClean.of(t.state.scenarios.first { it.name == "Weeknight" })))))
+        service.refresh(t.id); assertTrue(service.named("T20 Omni").state.schedules.any { it.hour == 6 })
+    }
+
+    @Test fun aScheduleThatSaysNothingIsNotAWholeHome() = with("yes") { service ->
+        control("odd-sched/t20-0001"); control("sched-state/t20-0001/1/2"); val id = service.named("T20 Omni").id; service.refresh(id)
+        fun now(sid: String) = service.named("T20 Omni").state.schedules.first { it.id == sid }
+        assertEquals("", now("8").other?.kind); assertEquals(Schedule.Invalid.RoomsChanged, now("1").invalid); assertNull(now("2").invalid)
+        assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(now("1").copy(roomIds = listOf(1))))); assertNull(now("1").invalid)
+        assertEquals(Outcome.Done, service.change(id, Change.DeleteSchedule("8")))
     }
 
     @Test fun aScheduledScenarioIsNotCalledWholeHomeAndSurvivesAnEdit() = with("yes") { service ->

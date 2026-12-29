@@ -52,7 +52,7 @@ class Setup {
 private val setups = mutableMapOf<RobotId, Setup>()
 private enum class Tool { None, GoTo, Boundaries, Rooms, Maps }
 /** The word in the sentence being changed. */
-private enum class Word { Target, Mode, Depth, Suction, Water }
+private enum class Word { Target, Scenario, Mode, Depth, Suction, Water }
 
 @Composable
 fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> Unit) {
@@ -123,7 +123,7 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
                         when {
                             tool == Tool.GoTo -> { tool = Tool.None; run { service.goTo(robot.id, point) } }
                             // Touching a room is always enough to start choosing rooms.
-                            pick -> map.rooms.lastOrNull { it.contains(point) }?.let { setup.what = What.Rooms; setup.toggle(it.id); if (word == Word.Target) word = null }
+                            pick -> map.rooms.lastOrNull { it.contains(point) }?.let { setup.what = What.Rooms; setup.toggle(it.id); if (word == Word.Target || word == Word.Scenario) word = null }
                         }
                     },
                 )
@@ -152,15 +152,15 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
     }
 }
 
-private fun Robot.kinds() = What.entries.filter {
+fun Robot.kinds() = What.entries.filter {
     when (it) {
         What.Rooms -> can(Capability.Rooms); What.Zones -> can(Capability.Zones)
-        What.Housekeeper -> can(Capability.Housekeeper); What.Home -> true; What.Scenario -> scenarios().isNotEmpty()
+        What.Housekeeper -> can(Capability.Housekeeper); What.Home -> true; What.Scenario -> can(Capability.SavedScenarios) || state.scenariosUnread != null
     }
 }
 
 /** Those for the map in use. */
-private fun Robot.scenarios() = if (!can(Capability.SavedScenarios)) emptyList() else state.scenarios.filter { s -> s.mapId == null || state.maps.none { it.active } || state.maps.any { it.active && it.id == s.mapId } }
+fun Robot.scenarios() = if (!can(Capability.SavedScenarios)) emptyList() else state.scenarios.filter { s -> s.mapId == null || state.maps.none { it.active } || state.maps.any { it.active && it.id == s.mapId } }
 private fun Setup.scene(robot: Robot) = robot.scenarios().firstOrNull { it.id == scenario }
 
 /** With no room picked the whole home is meant, so there is always something to start. */
@@ -239,7 +239,7 @@ private fun Prepare(robot: Robot, setup: Setup, busy: Boolean, word: Word?, onWo
     if (word != null) {
         val height = with(LocalDensity.current) { maxOf(tall.toDp(), 142.dp) }
         when (word) {
-            Word.Target -> Target(robot, setup, Modifier.height(height)) { onWord(null) }
+            Word.Target, Word.Scenario -> Target(robot, setup, word == Word.Scenario, Modifier.height(height)) { onWord(null) }
             Word.Mode -> Bars(robot.modes, mode, { it.label() }, false, Modifier.height(height)) { setup.mode = it; onWord(null) }
             Word.Depth -> Bars(robot.depths, depth, { it.label() }, true, Modifier.height(height)) { setup.depth = it; onWord(null) }
             Word.Suction -> Bars(robot.suctions, suction, { it.label() }, true, Modifier.height(height)) { setup.suction = it; onWord(null) }
@@ -260,6 +260,8 @@ private fun Prepare(robot: Robot, setup: Setup, busy: Boolean, word: Word?, onWo
             val auto = what == What.Housekeeper || what == What.Scenario
             if (!auto && robot.can(Capability.WorkMode) && robot.modes.size > 1 && mode != null) Term(mode.label(), "Mode") { onWord(Word.Mode) }
             if (robot.kinds().size > 1) Term(target, "What to clean") { onWord(Word.Target) }
+            // Named here too: behind "whole home" nobody would look for it.
+            if (What.Scenario in robot.kinds() && what != What.Scenario) Term("scenarios", "to a scenario", false) { onWord(Word.Scenario) }
             if (!auto && robot.depths.size > 1 && depth != null) Term("${depth.label().lowercase()} clean", "How thorough") { onWord(Word.Depth) }
             if (!auto && robot.can(Capability.Suction) && robot.suctions.size > 1 && mode != WorkMode.Mop && suction != null) Term("${suction.label().lowercase()} suction", "Suction") { onWord(Word.Suction) }
             if (!auto && robot.can(Capability.Water) && robot.waters.size > 1 && mode != WorkMode.Vacuum && water != null) Term("${water.label().lowercase()} water", "Water") { onWord(Word.Water) }
@@ -284,16 +286,21 @@ private fun Term(text: String, what: String, strong: Boolean = true, onClick: ()
 
 /** Kinds of clean, with this phone's saved ones above them. */
 @Composable
-private fun Target(robot: Robot, setup: Setup, modifier: Modifier, onDone: () -> Unit) {
+private fun Target(robot: Robot, setup: Setup, scenario: Boolean, modifier: Modifier, onDone: () -> Unit) {
     val saved = LocalContext.current.floorplan.savedCleans
     val all by saved.all.collectAsState()
     var naming by remember { mutableStateOf(false) }
     val mine = all[robot.id.did].orEmpty().filter { it.map == null || it.map == robot.map?.id }
     val now = robot.state.settings
     Column(modifier, Arrangement.spacedBy(8.dp, Alignment.Bottom)) {
-        val scenes = robot.scenarios(); val drawn = setup.current(robot).let { it == What.Rooms || it == What.Zones }
-        if (robot.can(Capability.Rooms) || scenes.isNotEmpty() || mine.isNotEmpty() || drawn) Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-            scenes.forEach { s -> Choice(s.name, setup.current(robot) == What.Scenario && setup.scenario == s.id, Modifier.height(50.dp)) { setup.scenario = s.id; setup.what = What.Scenario; onDone() } }
+        val scenes = robot.scenarios(); var listing by remember { mutableStateOf(scenario || setup.current(robot) == What.Scenario) }; var checking by remember { mutableStateOf(false) }
+        val service = LocalContext.current.floorplan.service; val scope = rememberCoroutineScope()
+        // One made in ECOVACS HOME a moment ago should be here too.
+        fun look() { if (!checking) { checking = true; scope.launch { try { service.readScenarios(robot.id) } finally { checking = false } } } }
+        LaunchedEffect(Unit) { if (scenario) look() }
+        if (listing) Scenes(robot, scenes, setup.scenario.takeIf { setup.current(robot) == What.Scenario }, checking) { setup.scenario = it.id; setup.what = What.Scenario; onDone() }
+        val drawn = setup.current(robot).let { it == What.Rooms || it == What.Zones }
+        if (!listing && (robot.can(Capability.Rooms) || mine.isNotEmpty() || drawn)) Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
             mine.forEach { clean ->
                 Row(Modifier.height(50.dp), verticalAlignment = Alignment.CenterVertically) {
                     Choice(clean.name, false, Modifier.fillMaxHeight(), role = Role.Button) {
@@ -307,10 +314,14 @@ private fun Target(robot: Robot, setup: Setup, modifier: Modifier, onDone: () ->
                 }
             }
             if (drawn) TextButton({ naming = true }) { Text("Save this clean", style = Type.heading.copy(color = Ink.main)) }
-            else if (mine.isEmpty() && scenes.isEmpty()) Text("Tap rooms on the map, or choose:", style = Type.small)
+            else if (mine.isEmpty()) Text("Tap rooms on the map, or choose:", style = Type.small)
         }
         // Rooms are chosen on the map itself, so this only has to offer the rest.
-        Bars(robot.kinds().filter { it != What.Rooms && it != What.Scenario }, setup.current(robot), { it.label }, false, Modifier.height(80.dp)) { kind ->
+        Bars(robot.kinds().filter { it != What.Rooms }, if (listing) What.Scenario else setup.current(robot), { it.label }, false, Modifier.height(80.dp)) { kind ->
+            if (kind == What.Scenario) {
+                listing = true; look()
+                return@Bars
+            }
             setup.what = kind
             if (kind == What.Zones && setup.zones.isEmpty()) robot.map?.let { setup.zones = listOf(it.startBox()); setup.zone = 0 }
             if (kind == What.Home) setup.rooms = emptyList()
@@ -321,6 +332,42 @@ private fun Target(robot: Robot, setup: Setup, modifier: Modifier, onDone: () ->
         val p = setup.plan(robot)
         saved.put(robot.id, SavedClean(name, if (setup.current(robot) == What.Rooms) setup.rooms else emptyList(), p.suction ?: now.suction, p.water ?: now.water, p.workMode ?: now.workMode, p.passes ?: 1, p.edgeDeepClean, robot.map?.id, (p.depth ?: now.depth).takeIf { robot.depths.size > 1 }, if (setup.current(robot) == What.Zones) setup.zones else emptyList()))
         naming = false; onDone()
+    }
+}
+
+/** Why there is nothing to pick from. */
+private fun Robot.noScenarios(): String {
+    fun here(s: Scenario) = s.mapId == null || state.maps.none { it.active } || state.maps.any { it.active && it.id == s.mapId }
+    val off = state.scenariosOff.firstOrNull(::here); val far = state.scenarios.firstOrNull() ?: state.scenariosOff.firstOrNull()
+    return when {
+        state.scenariosUnread != null -> "The robot didn't list its scenarios: ${state.scenariosUnread}"
+        off != null -> "${off.name} can't run: the robot marks it as not valid, or it has nothing to clean."
+        far != null -> "None for this map. ${far.name} is for ${state.maps.firstOrNull { it.id == far.mapId }?.name ?: "a map the robot doesn't list"}."
+        else -> "The robot lists no scenarios. Make one in ECOVACS HOME, then tap Scenario again."
+    }
+}
+
+/** Everything needed to work out why a scenario is missing, and how ECOVACS HOME saves one when that was overheard. */
+private fun Robot.scenarioDetails() = listOfNotNull(state.scenariosRaw ?: "not asked yet", state.scenariosHeard,
+    "maps: ${state.maps.joinToString { "${it.id}${if (it.active) " in use" else ""}" }}", "model: $deviceClass, firmware ${state.firmware}").joinToString("\n")
+
+/** The scenarios to pick from, or why there are none. */
+@Composable
+fun Scenes(robot: Robot, scenes: List<Scenario>, chosen: String?, checking: Boolean, onPick: (Scenario) -> Unit) {
+    val context = LocalContext.current
+    val copy = @Composable { TextButton({ context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Scenarios", robot.scenarioDetails())) }) { Text("Copy details", style = Type.heading.copy(color = Ink.main)) } }
+    if (scenes.isNotEmpty()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+            scenes.forEach { s -> Choice(s.name, chosen == s.id, Modifier.height(50.dp)) { onPick(s) } }
+            // Another one may still be missing.
+            copy()
+        }
+        return
+    }
+    val wait = checking || robot.state.scenariosRaw == null && !robot.asked
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (wait) "Checking for scenarios" else robot.noScenarios(), Modifier.weight(1f), style = Type.small)
+        if (!wait) copy()
     }
 }
 

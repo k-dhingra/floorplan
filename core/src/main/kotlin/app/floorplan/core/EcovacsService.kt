@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.*
 
 private const val T20 = "p1jij8"
+private val Device.hasScenarios get() = hasScenarios(clazz)
 private const val QUICK_MAP = "quickBuilding"
 /** How far two accounts of the same clean may differ. */
 private const val SLACK = 180_000L
@@ -84,12 +85,21 @@ class EcovacsService(
         var reading: kotlinx.coroutines.Job? = null
         var confirming: kotlinx.coroutines.Job? = null
         val requests = HashMap<String, String>()
+        /** Ways to ask for scenarios. One that ECOVACS HOME is heard using joins them. */
+        val sceneForms = mutableListOf<JsonObject?>(obj("type" to "1,2,4"), obj("type" to "1,2"), null)
+        /** Requests by others that are about scenarios, waiting for the robot's reply. */
+        val sceneTalk = HashSet<String>()
+        val sceneHeard = ArrayDeque<String>()
+        /** The last list the robot gave without this app asking, and when. */
+        var sceneTold: Pair<Long, JsonElement>? = null
         /** Schedules exactly as the robot sent them, so an edit keeps fields this app does not show. */
         val rawSchedules = HashMap<String, JsonObject>()
         /** The number each saved map has on the robot. A new schedule names its map by this as well. */
         var mapSlots = emptyMap<String, Int>()
         /** Uses getSched_V2 and setSched_V2, which nest what to clean one level deeper. */
         var newSchedules = false
+        /** Which schedules to ask for: 1 is cleaning, 0 is everything. */
+        var scheduleKind = 1
         /** The kind of clean the robot says it is doing. */
         var kind: String? = null
         /** Offered by model family, tried, and found missing. */
@@ -501,10 +511,10 @@ class EcovacsService(
             if ((first as? Outcome.Failed)?.reason != Outcome.Reason.Unsupported) return first
             return send(u, "getCleanInfo_V2", null).also { if (it is Outcome.Done) u.v2 = true }
         }
-        val result = if (read.name == "getSched") askSchedules(u) else send(u, if (read.name == "getCleanInfo") "getCleanInfo_V2" else read.name, read.args)
+        val result = if (read.name == "getSched") askSchedules(u) else if (read.name == "getQuickCommand") askScenarios(u) else send(u, if (read.name == "getCleanInfo") "getCleanInfo_V2" else read.name, read.args)
         if (result is Outcome.Done) { u.recalled -= read.proves.toSet(); if (u.has.addAll(read.proves)) publish() }
         else if (result is Outcome.Failed && result.reason == Outcome.Reason.Unsupported) {
-            u.absent += read
+            if (read.name != "getQuickCommand" || !u.device.hasScenarios) u.absent += read
             if (u.has.removeAll(read.proves.filter { it in u.recalled }.toSet())) publish()
         }
         return result
@@ -512,13 +522,68 @@ class EcovacsService(
 
     /** Newer robots, the T20 among them, only answer the second form. The official app asks for type 1, cleaning. */
     private suspend fun askSchedules(u: RobotUnit): Outcome {
-        val new = send(u, "getSched_V2", obj("type" to 1))
+        val new = send(u, "getSched_V2", obj("type" to u.scheduleKind))
         if (new is Outcome.Done) { u.newSchedules = true; u.state = u.state.copy(schedulesUnread = null); return new }
         val old = if (u.newSchedules) new else send(u, "getSched", null)
         // Said on screen instead of leaving the section out, which looked as if the app had no schedules.
         u.state = u.state.copy(schedulesUnread = if (old is Outcome.Done) null else "${why(new)}; ${why(old)}")
         return old
     }
+    /**
+     * Asks in every known way until one finds something for the map in use. ECOVACS HOME asks for types 1, 2 and 4 (seen with a T50 and a T90),
+     * used to ask for 1 and 2 (seen with an X2), and its camera page gives no type. No T20 has been seen answering. A robot may say OK
+     * to a type it doesn't know and list nothing, so an empty answer is no reason to stop.
+     */
+    private suspend fun askScenarios(u: RobotUnit): Outcome {
+        val found = LinkedHashMap<String, Pair<Scenario, Boolean>>(); val log = mutableListOf<String>(); val failed = mutableListOf<Outcome.Failed>(); var answered = false
+        fun add(data: JsonElement?) = scenariosIn(data).forEach { if (found[it.first.id]?.second != true) found[it.first.id] = it }
+        fun enough() = found.values.any { (s, runs) -> runs && (s.mapId == null || u.map.id == null || s.mapId == u.map.id) }
+        for (form in u.sceneForms.toList()) {
+            var body: JsonElement? = null
+            suspend fun once() = send(u, "getQuickCommand", form) { body = (it["resp"] as? JsonObject)?.get("body") ?: it }
+            var result = once()
+            // Worth a second try only while nothing has been answered: silence after an answer is about the question.
+            if (!answered && (result as? Outcome.Failed)?.reason == Outcome.Reason.NoReply) result = once()
+            log += "asked ${form ?: "without a type"}: ${body ?: why(result)}"
+            if (result is Outcome.Done) { answered = true; add((body as? JsonObject)?.get("data")) } else failed += result as Outcome.Failed
+            // Asking differently won't help a robot that doesn't answer at all.
+            if (enough() || result is Outcome.Failed && result.reason != Outcome.Reason.Rejected && result.reason != Outcome.Reason.Unsupported) break
+        }
+        if (!enough()) u.sceneTold?.takeIf { clock() - it.first < 600_000 }?.let { add(it.second); if (enough()) answered = true }
+        val result = if (answered) Outcome.Done else failed.firstOrNull { it.reason != Outcome.Reason.Unsupported } ?: failed.first()
+        if (answered) u.state = u.state.copy(scenarios = found.values.filter { it.second }.map { it.first }, scenariosOff = found.values.filter { !it.second }.map { it.first })
+        // Said on screen, because an empty menu looked as if the app had no scenarios.
+        u.state = u.state.copy(scenariosRaw = log.joinToString("\n"), scenariosUnread = if (answered || !u.device.hasScenarios) null else failed.map(::why).distinct().joinToString("; "))
+        publish()
+        return result
+    }
+    /** Kept as it was said, without the addresses it was sent to. */
+    private fun hear(u: RobotUnit, who: String, what: JsonElement?) {
+        val line = "$who: $what"
+        u.sceneHeard.remove(line); u.sceneHeard.addLast(line)
+        if (u.sceneHeard.size > 12) u.sceneHeard.removeFirst()
+        u.state = u.state.copy(scenariosHeard = u.sceneHeard.joinToString("\n"))
+    }
+    /**
+     * Follows what ECOVACS HOME and the robot say about scenarios. How it asks may be a way this app doesn't know, and how it saves one
+     * hasn't been published whole, so the details people copy have to show it.
+     */
+    private fun overheard(u: RobotUnit, id: String, name: String, body: JsonObject?, reply: Boolean) {
+        val about = name.contains("QuickCommand", true) || body.toString().let { "\"qcid\"" in it || "map-customize" in it }
+        if (!reply) {
+            if (!about) return
+            if (u.sceneTalk.size > 50) u.sceneTalk.clear()
+            u.sceneTalk += id; hear(u, "ECOVACS HOME sent $name", body?.get("data"))
+            if (name == "getQuickCommand") (body?.get("data") as? JsonObject).let { if (it !in u.sceneForms && u.sceneForms.size < 8) u.sceneForms += it }
+        } else if (u.sceneTalk.remove(id)) {
+            hear(u, "the robot answered $name", body)
+            if (name == "getQuickCommand" && body.num("code") == 0 && scenariosIn(body?.get("data")).isNotEmpty()) {
+                u.sceneTold = clock() to body!!.getValue("data")
+                if (u.state.scenarios.none { it.mapId == null || it.mapId == u.map.id }) scope.launch { ask(u, probes.first { it.name == "getQuickCommand" }) }
+            }
+        }
+    }
+    override suspend fun readScenarios(robot: RobotId): Unit = on { units[robot.did]?.let { u -> if (!u.numbered) ask(u, probes.first { it.name == "getQuickCommand" }) } }
     private fun why(o: Outcome) = (o as Outcome.Failed).let { it.detail.ifEmpty { it.reason.name } }
 
     /** Repeats [once] until there is a map to draw. It returns what went wrong, or null when there is nothing more to ask. */
@@ -572,8 +637,8 @@ class EcovacsService(
     }
 
     /** Sends one command, applies any data in the answer, and tracks whether the robot is reachable. */
-    private suspend fun send(u: RobotUnit, name: String, args: JsonElement?): Outcome {
-        val reply = try { exchange(u, name, args) } catch (e: LoginRefused) { return Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+    private suspend fun send(u: RobotUnit, name: String, args: JsonElement?, onReply: ((JsonObject) -> Unit)? = null): Outcome {
+        val reply = try { exchange(u, name, args).also { onReply?.invoke(it) } } catch (e: LoginRefused) { return Outcome.Failed(Outcome.Reason.NotSignedIn, "")
         } catch (e: IOException) { return Outcome.Failed(if (online) Outcome.Reason.NoReply else Outcome.Reason.NoNetwork, "") }
         if (reply.text("ret") != "ok") {
             if (reply.num("errno") == 4200) { confirmOffline(u); return Outcome.Failed(Outcome.Reason.RobotOffline, "") }
@@ -636,10 +701,10 @@ class EcovacsService(
         } else if (part.getOrNull(1) == "p2p" && part.size > 10) {
             // Another phone or the official app changed something: re-read it once the robot agrees.
             // Our own commands are echoed too, and were already read back.
-            if (part[9] == "q") { if (part[5] != myId) units[part[6]]?.let { if (it.requests.size > 50) it.requests.clear(); it.requests[part[10]] = part[2] } }
+            if (part[9] == "q") { if (part[5] != myId) units[part[6]]?.let { if (it.requests.size > 50) it.requests.clear(); it.requests[part[10]] = part[2]; overheard(it, part[10], part[2], message["body"] as? JsonObject, false) } }
             else units[part[3]]?.let { u ->
                 val name = u.requests.remove(part[10]) ?: return
-                heard(u, message); publish()
+                heard(u, message); overheard(u, part[10], name, message["body"] as? JsonObject, true); publish()
                 if (name.startsWith("set") || name.startsWith("clean") || name == "charge" || u.numbered) scope.launch { reread(u, name) }
             }
         }
@@ -705,7 +770,11 @@ class EcovacsService(
     private fun apply(u: RobotUnit, name: String, data: JsonElement) {
         val topic = name.replaceFirst(Regex("^(get|on|off|report)"), "").removeSuffix("_V2")
         if (topic == "LifeSpan") { parts(u, data as? JsonArray ?: return); return }
-        if (topic == "QuickCommand") { scenarios(u, data); return }
+        if (topic == "QuickCommand") {
+            // A push may be about one map only, so the whole list is read again. Answers are read where they were asked for.
+            if (!name.startsWith("get")) { u.sceneTold = clock() to data; hear(u, "the robot announced", data); scope.launch { ask(u, probes.first { it.name == "getQuickCommand" }) } }
+            return
+        }
         if (topic == "Sched") { schedules(u, data); return }
         if (topic == "Error") {
             val codes = (data as? JsonObject)?.get("code") as? JsonArray ?: return
@@ -821,15 +890,6 @@ class EcovacsService(
         u.state = u.state.copy(consumables = (u.state.consumables.filter { old -> fresh.none { it.part == old.part } } + fresh).sortedBy { it.part })
     }
 
-    /** Patrols are listed too, as type 2, but none of these robots has the camera for them. */
-    private fun scenarios(u: RobotUnit, data: JsonElement) {
-        val d = (data as? JsonArray)?.firstOrNull() ?: data
-        u.state = u.state.copy(scenarios = ((d as? JsonObject)?.get("array") as? JsonArray).orEmpty().filter { it.num("type") != 2 }.mapNotNull { e ->
-            val id = e.text("qcid")?.ifEmpty { null } ?: return@mapNotNull null
-            Scenario(id, e.text("name")?.ifBlank { null } ?: "Scenario $id", (e.text("mid") ?: d.text("mid"))?.takeIf { it.isNotEmpty() && it != "0" })
-        })
-    }
-
     /** Progress is told without repeating which voice is in use. */
     private fun voice(d: JsonObject, was: Voice?): Voice {
         val e = (d["downloads"] as? JsonArray)?.firstOrNull()
@@ -856,11 +916,12 @@ class EcovacsService(
             val what = ((e as JsonObject)["content"] as? JsonObject).text("jsonStr")?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
             val inner = (what as? JsonObject)?.get("content") as? JsonObject // Only the newer form nests it.
             val rooms = if ((inner ?: what).text("type") == "spotArea") (if (inner != null) inner.text("value") else what.text("content")).orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() } else emptyList()
-            val kind = (inner ?: what).text("type")
-            val other = if (kind == null || kind == "auto" || kind == "spotArea") null else OtherClean(kind, if (inner != null) inner.text("value") else what.text("content"), what.toString())
+            val kind = (inner ?: what).text("type").orEmpty()
+            // One that doesn't say what it cleans is not a whole home.
+            val other = if (kind == "auto" || kind == "spotArea") null else OtherClean(kind, if (inner != null) inner.text("value") else what.text("content"), (inner ?: what).text("name"))
             // The robot's string starts on Sunday.
-            Schedule(e.text("sid").orEmpty(), e.on("enable") ?: false, e.num("hour") ?: 0, e.num("minute") ?: 0, (1..7).map { repeat[it % 7] == '1' }, rooms, e.text("mid")?.ifEmpty { null }, other)
-        })
+            Schedule(e.text("sid").orEmpty(), e.on("enable") ?: false, e.num("hour") ?: 0, e.num("minute") ?: 0, (1..7).map { repeat[it % 7] == '1' }, rooms, e.text("mid")?.ifEmpty { null }, other, e.num("state") ?: 0)
+        }, schedulesRaw = data.toString())
     }
 
     /** The kept map until the robot's own is whole, so the screen never goes back to a half-drawn one. */
@@ -1419,36 +1480,53 @@ class EcovacsService(
         val whole = ((old?.get("content") as? JsonObject).text("jsonStr"))?.let { runCatching { json.parseToJsonElement(it) as JsonObject }.getOrNull() } ?: JsonObject(emptyMap())
         val before = if (u.newSchedules) whole["content"] as? JsonObject ?: JsonObject(emptyMap()) else whole
         val list = if (u.newSchedules) "value" else "content"
-        // Schedules of a kind this app does not know, such as a patrol, keep their content untouched.
-        val known = before.text("type") in listOf(null, "auto", "spotArea")
-        val what = if (!known) before else if (s.roomIds.isEmpty()) JsonObject(before - list - "areaName" - "subtype" + ("type" to JsonPrimitive("auto")))
-            else JsonObject(before - "areaName" + mapOf("type" to JsonPrimitive("spotArea"), list to JsonPrimitive(s.roomIds.joinToString(","))))
+        val was = u.state.schedules.firstOrNull { it.id == s.id }?.other
+        val other = s.other
+        if (other != null && other != was && !(other.isScenario && u.newSchedules)) return unsupported
+        val plain = before - list - "areaName" - "subtype" - "name"
+        val what = when {
+            // Schedules of a kind this app does not know, such as a patrol, keep their content untouched.
+            other != null && other == was -> before
+            other != null -> JsonObject(plain + obj("name" to other.name.orEmpty(), "type" to other.kind, list to other.value.orEmpty()))
+            s.roomIds.isEmpty() -> JsonObject(plain + ("type" to JsonPrimitive("auto")))
+            else -> JsonObject((if (u.newSchedules) obj("subtype" to "0", "areaName" to "") else emptyMap()) + (before - "areaName" - "name") + obj("type" to "spotArea", list to s.roomIds.joinToString(",")))
+        }
+        // Every schedule captured from a robot names this page of the official app beside what to clean. Without it a T20 says OK and lists nothing.
+        val router = if (u.newSchedules) mapOf("router" to (whole["router"] ?: JsonPrimitive("plan"))) else emptyMap()
         val name = (old?.get("content") as? JsonObject).text("name") ?: "clean"
-        val base = old ?: obj("index" to (u.mapSlots[u.map.id] ?: 0), "trigger" to "app", "state" to 0, "mid" to u.map.id.orEmpty())
+        val map = s.mapId ?: u.map.id
+        val base = old?.let { if (what == before && (router.isEmpty() || "router" in whole)) it else it + ("state" to JsonPrimitive(0)) } ?: obj("index" to (u.mapSlots[map] ?: 0), "trigger" to "app", "state" to 0, "mid" to map.orEmpty())
         val body = JsonObject(base + obj(
             "act" to if (old == null) "add" else "mod", "sid" to sid, "enable" to if (s.enabled) 1 else 0, "hour" to s.hour, "minute" to s.minute,
             "repeat" to (0..6).joinToString("") { if (s.days.getOrElse((it + 6) % 7) { false }) "1" else "0" },
-            "content" to obj("name" to name, "jsonStr" to (if (u.newSchedules) JsonObject(whole + ("content" to what)) else what).toString()),
+            "content" to obj("name" to name, "jsonStr" to (if (u.newSchedules) JsonObject(whole + router + ("content" to what)) else what).toString()),
         ))
+        val earlier = u.rawSchedules.keys.toSet()
         // The same clean, however the robot lists its rooms.
-        fun same(x: Schedule) = x.enabled == s.enabled && x.hour == s.hour && x.minute == s.minute && x.days == s.days && x.roomIds.toSet() == s.roomIds.toSet()
-        fun saved() = u.state.schedules.firstOrNull { it.id == sid }
+        fun same(x: Schedule) = x.enabled == s.enabled && x.hour == s.hour && x.minute == s.minute && x.days == s.days && x.roomIds.toSet() == s.roomIds.toSet() && x.other?.kind == s.other?.kind && x.other?.value == s.other?.value
+        // A robot may number a new one itself.
+        fun saved() = u.state.schedules.firstOrNull { it.id == sid } ?: if (old == null) u.state.schedules.firstOrNull { it.id !in earlier } else null
         return schedule(u, body, { val x = saved() ?: return@schedule "it said OK, but the schedule isn't in its list."
             "it said OK, but it still has " + listOf("%02d:%02d".format(x.hour, x.minute), if (x.days.none { it }) "once" else "${x.days.count { it }} days a week",
-                if (x.other != null) "the same clean" else if (x.roomIds.isEmpty()) "whole home" else if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms", if (x.enabled) "on" else "off").joinToString() + "." }) {
-            // A robot may number a new one itself.
-            saved()?.let(::same) ?: (old == null && u.state.schedules.any(::same))
+                if (x.other != null) x.other.name ?: "a clean it doesn't explain" else if (x.roomIds.isEmpty()) "whole home" else if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms", if (x.enabled) "on" else "off").joinToString() + "." }) {
+            saved()?.let(::same) ?: false
         }
     }
 
     /** [instead] says what the robot has when that isn't what was asked for. */
     private suspend fun schedule(u: RobotUnit, body: JsonObject, instead: () -> String, confirmed: () -> Boolean): Outcome {
+        u.state = u.state.copy(scheduleSent = body.toString())
         send(u, if (u.newSchedules) "setSched_V2" else "setSched", body).let { if (it is Outcome.Failed) return it }
         // Real robots can take several seconds to list what they have just accepted.
         var read = false
         for (wait in listOf(400L, 600L, 1_000L, 1_500L, 2_000L, 3_000L)) {
             delay(wait)
             if (askSchedules(u) is Outcome.Done) { read = true; if (confirmed()) return Outcome.Done }
+        }
+        // It may be there, but filed under something other than cleaning.
+        if (read && u.newSchedules && u.scheduleKind != 0) {
+            val listed = u.rawSchedules.size
+            if (send(u, "getSched_V2", obj("type" to 0)) is Outcome.Done) { if (confirmed() || u.rawSchedules.size > listed) u.scheduleKind = 0; if (confirmed()) return Outcome.Done }
         }
         return Outcome.Failed(Outcome.Reason.Rejected, if (read) instead() else "it said OK, but didn't answer when asked for its schedules. Go back and check the list.")
     }
@@ -1514,6 +1592,23 @@ private val roomNames = listOf(null, "Living room", "Dining room", "Bedroom", "S
 /** "passes,suction,water", numbered as in the settings for the whole home. */
 internal fun care(text: String?): RoomCare? = text?.split(',')?.map { it.trim().toIntOrNull() }?.takeIf { it.size == 3 }?.let { (count, speed, amount) ->
     RoomCare(count?.takeIf { it in 1..2 } ?: return null, suctions[speed] ?: return null, Water.entries.getOrNull((amount ?: 0) - 1) ?: return null)
+}
+/**
+ * Every scenario in an answer and whether it can run. Robots seen so far give one group for each saved map; others may nest or number them
+ * differently, so anything with a qcid counts. Like the official app, those marked as not valid or with nothing to clean can't run.
+ */
+internal fun scenariosIn(e: JsonElement?, group: String? = null): List<Pair<Scenario, Boolean>> {
+    if (e is JsonArray) return e.flatMap { scenariosIn(it, group) }
+    if (e !is JsonObject) return emptyList()
+    val map = group ?: e.text("mid")?.takeIf { it.isNotEmpty() && it != "0" }
+    val id = e.text("qcid")?.ifEmpty { null }
+    if (id == null) {
+        val order = e.text("sort").orEmpty().split(',')
+        return e.values.flatMap { scenariosIn(it, map) }.sortedBy { (s) -> order.indexOf(s.id).let { if (it < 0) order.size else it } }
+    }
+    // Leaving the content out altogether says nothing against an ordinary scenario: only its number is needed to start it.
+    val content = when (val c = e["content"]) { null -> (e.num("type") ?: 1) == 1; is JsonPrimitive -> !c.contentOrNull.isNullOrBlank(); else -> true }
+    return listOf(Scenario(id, e.text("name")?.ifBlank { null } ?: "Scenario $id", map) to (content && (e.num("state") ?: 0) == 0))
 }
 private val BoundaryKind.wire get() = if (this == BoundaryKind.NoGo) "vw" else "mw"
 private fun v2(act: String, type: String, content: JsonObject = obj("count" to 1, "donotClean" to "")) =

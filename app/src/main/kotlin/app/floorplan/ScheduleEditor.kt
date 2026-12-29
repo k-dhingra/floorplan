@@ -18,7 +18,22 @@ import kotlinx.coroutines.launch
 val dayNames = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 /** What it cleans when that isn't the whole home or chosen rooms, by name when the robot lists it as a scenario. */
-fun Robot.otherClean(s: Schedule): String? = s.other?.let { o -> state.scenarios.firstOrNull { it.id == o.value }?.name ?: "Set in ECOVACS HOME" }
+fun Robot.otherClean(s: Schedule): String? = s.other?.let { o -> state.scenarios.firstOrNull { it.id == o.value }?.name ?: o.name?.ifBlank { null } ?: if (o.kind.isEmpty()) "Doesn't say what to clean" else "Set in ECOVACS HOME" }
+
+/** Why the robot won't run it, or null when it will. */
+fun Schedule.trouble() = when (invalid) {
+    null -> null
+    Schedule.Invalid.OtherMap -> "Won't run: its map isn't the one in use."
+    Schedule.Invalid.RoomsChanged -> "Won't run: its rooms have changed. Choose them again."
+    Schedule.Invalid.ScenarioChanged -> "Won't run: its scenario has changed. Choose it again."
+    Schedule.Invalid.AdvancedModeOff -> "Won't run: advanced mode is off."
+    Schedule.Invalid.Unknown -> "The robot marks this as not valid (code $state)."
+}
+
+/** Everything needed to work out why a schedule won't save. */
+private fun Robot.scheduleDetails() = "sent: ${state.scheduleSent}\nlisted: ${state.schedulesRaw}\nmaps: ${state.maps.joinToString { "${it.id}${if (it.active) " in use" else ""}" }}\nmodel: $deviceClass, firmware ${state.firmware}"
+
+private enum class Cleans(val label: String) { Home("Whole home"), Rooms("Chosen rooms"), Scenario("Scenario") }
 
 fun Schedule.summary(names: Map<Int, String>, other: String? = null): String {
     val chosen = dayNames.filterIndexed { i, _ -> days.getOrElse(i) { false } }
@@ -36,7 +51,9 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
     val service = context.floorplan.service
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf(start) }
-    var some by remember { mutableStateOf(start.roomIds.isNotEmpty()) }
+    var cleans by remember { mutableStateOf(if (start.other != null) Cleans.Scenario else if (start.roomIds.isNotEmpty()) Cleans.Rooms else Cleans.Home) }
+    val some = cleans == Cleans.Rooms
+    var checking by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     fun send(change: Change) {
@@ -55,10 +72,8 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
             }
             Column {
                 Text("Repeat", Modifier.padding(bottom = 6.dp), style = Type.heading)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    dayNames.forEachIndexed { i, day ->
-                        Choice(day, draft.days[i], tight = true, role = Role.Checkbox) { draft = draft.copy(days = draft.days.toMutableList().also { it[i] = !it[i] }) }
-                    }
+                Even(dayNames, { it }, 4.dp, Modifier) { i, day, style ->
+                    Choice(day, draft.days[i], Modifier.weight(1f), tight = true, role = Role.Checkbox, style = style) { draft = draft.copy(days = draft.days.toMutableList().also { it[i] = !it[i] }) }
                 }
                 if (draft.days.none { it }) Text("Runs once, then switches off.", Modifier.padding(top = 6.dp), style = Type.small)
             }
@@ -66,16 +81,26 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
             val floor = robot.otherFloor(start)
             // The rooms on screen belong to another map, so choosing among them would clean the wrong ones.
             val other = robot.otherClean(start)
-            if (other != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(if (other == "Set in ECOVACS HOME") "Clean" else "Scenario", style = Type.heading)
-                    Text(other, style = Type.body)
-                    Text("You can change when this runs, but not what it cleans.", style = Type.small)
+            val fixed = floor != null || start.other?.isScenario == false
+            if (start.other?.isScenario == false) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Clean", style = Type.heading)
+                Text(other.orEmpty(), style = Type.body)
+                Text("You can change when this runs, but not what it cleans.", style = Type.small)
+            } else if (floor != null) Text((if (other != null) "Runs $other on ${floor.name}" else if (start.roomIds.isEmpty()) "Cleans the whole of ${floor.name}" else "Cleans chosen rooms on ${floor.name}") + ". Switch to that map to change what it cleans.", style = Type.small)
+            else {
+                val offered = Cleans.entries.filter { when (it) { Cleans.Home -> true; Cleans.Rooms -> rooms.isNotEmpty() || some; Cleans.Scenario -> What.Scenario in robot.kinds() || start.other != null } }
+                Picker("Clean", offered, cleans, { it.label }) {
+                    cleans = it
+                    if (it == Cleans.Scenario && !checking) { checking = true; scope.launch { try { service.readScenarios(robot.id) } finally { checking = false } } }
                 }
-                QuietButton("Copy schedule details", Modifier.fillMaxWidth()) { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Schedule", start.other?.raw.orEmpty())) }
-            } else if (floor != null) Text("Cleans ${if (start.roomIds.isEmpty()) "the whole of ${floor.name}" else "chosen rooms on ${floor.name}"}. Switch to that map to change its rooms.", style = Type.small)
-            else Picker("Clean", listOf(false, true), some, { if (it) "Chosen rooms" else "Whole home" }, rooms.isNotEmpty()) { some = it }
-            if (some && floor == null && other == null) {
+                if (cleans == Cleans.Scenario) {
+                    Scenes(robot, robot.scenarios(), draft.other?.value, checking) { draft = draft.copy(other = OtherClean.of(it)) }
+                    // Its scenario may have been deleted since.
+                    if (other != null && draft.other == start.other && robot.scenarios().none { it.id == start.other?.value }) Text("Now set to $other, which isn't among this map's scenarios.", style = Type.small)
+                }
+            }
+            start.trouble()?.let { Problem(it) }
+            if (some && !fixed) {
                 fun toggle(id: Int) { draft = draft.copy(roomIds = if (id in draft.roomIds) draft.roomIds - id else draft.roomIds + id) }
                 robot.map?.let { map ->
                     MapCanvas(map, Modifier.fillMaxWidth().height(320.dp).background(Ink.surface), selected = draft.roomIds, showTrace = false, pickable = true, docked = robot.state.onDock, still = true,
@@ -87,7 +112,10 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
             }
             SwitchRow("On", draft.enabled) { draft = draft.copy(enabled = it) }
             problem?.let { Problem(it) }
-            MainButton("Save schedule", Modifier.fillMaxWidth(), !some || draft.roomIds.isNotEmpty(), busy) { send(Change.SaveSchedule(draft.copy(roomIds = if (some) draft.roomIds else emptyList()))) }
+            MainButton("Save schedule", Modifier.fillMaxWidth(), when (cleans) { Cleans.Home -> true; Cleans.Rooms -> draft.roomIds.isNotEmpty(); Cleans.Scenario -> draft.other != null }, busy) {
+                send(Change.SaveSchedule(draft.copy(roomIds = if (some) draft.roomIds else emptyList(), other = draft.other.takeIf { cleans == Cleans.Scenario })))
+            }
+            if (start.id.isNotEmpty() || problem != null) QuietButton("Copy schedule details", Modifier.fillMaxWidth()) { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Schedule", robot.scheduleDetails())) }
             if (start.id.isNotEmpty()) QuietButton("Delete schedule", Modifier.fillMaxWidth(), !busy) { send(Change.DeleteSchedule(start.id)) }
         }
     } }

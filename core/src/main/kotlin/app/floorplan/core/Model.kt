@@ -62,7 +62,19 @@ data class RobotState(
     val schedules: List<Schedule> = emptyList(),
     /** What the robot said when it was asked for its schedules and gave none. Null when it answered. */
     val schedulesUnread: String? = null,
+    /** Its last list as it was, and the last change sent, to find out why one won't save. */
+    val schedulesRaw: String? = null,
+    val scheduleSent: String? = null,
+    /** Of every saved map, not only the one in use. */
     val scenarios: List<Scenario> = emptyList(),
+    /** Listed too, but marked by the robot as not valid or without anything to clean. */
+    val scenariosOff: List<Scenario> = emptyList(),
+    /** Why a robot that should have scenarios didn't list them. Null when it answered. */
+    val scenariosUnread: String? = null,
+    /** Every way it was last asked for scenarios with its answer as it was, a line each, to find out why one is missing. */
+    val scenariosRaw: String? = null,
+    /** What ECOVACS HOME and the robot said to each other about scenarios while this app was listening, word for word. */
+    val scenariosHeard: String? = null,
     val network: Network? = null,
     val firmware: String? = null,
     val mopAttached: Boolean? = null,
@@ -139,11 +151,20 @@ data class Schedule(
     val days: List<Boolean>, val roomIds: List<Int>,
     /** The map its rooms belong to, when the robot says. */
     val mapId: String? = null,
-    /** Set when it cleans something other than the whole home or chosen rooms. Its content is kept as it is. */
+    /** Set when it cleans something other than the whole home or chosen rooms. */
     val other: OtherClean? = null,
-)
-/** [value] is the scenario's id when it is a scenario. [raw] is the robot's own description. */
-data class OtherClean(val kind: String, val value: String?, val raw: String)
+    /** Not 0 when the robot says it won't run this; see [Invalid]. */
+    val state: Int = 0,
+) {
+    /** Why the robot won't run it. The numbers and their meaning are from the official app. */
+    val invalid get() = when (state) { 0 -> null; 1, 3 -> Invalid.OtherMap; 2 -> Invalid.RoomsChanged; 6 -> Invalid.AdvancedModeOff; 7 -> Invalid.ScenarioChanged; else -> Invalid.Unknown }
+    enum class Invalid { OtherMap, RoomsChanged, AdvancedModeOff, ScenarioChanged, Unknown }
+}
+/** Content this app does not know is kept as it is. [kind] is empty when the robot didn't say what it cleans. [value] is a scenario's id. */
+data class OtherClean(val kind: String, val value: String?, val name: String? = null) {
+    val isScenario get() = kind == SCENARIO
+    companion object { const val SCENARIO = "qcClean"; fun of(s: Scenario) = OtherClean(SCENARIO, s.id, s.name) }
+}
 /** A clean set up in ECOVACS HOME and kept on the robot. [mapId] is null when it fits any map. */
 data class Scenario(val id: String, val name: String, val mapId: String?)
 

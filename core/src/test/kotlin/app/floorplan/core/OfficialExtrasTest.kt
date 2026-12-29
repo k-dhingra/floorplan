@@ -31,12 +31,72 @@ class OfficialExtrasTest {
 
     @Test fun startsAScenarioKeptOnTheRobot() = with { service ->
         val t = service.named("T20 Omni"); val ground = t.state.maps.first { it.active }.id
-        assertEquals(listOf("Weeknight", "Upstairs only"), t.state.scenarios.map { it.name }); assertEquals(ground, t.state.scenarios[0].mapId)
-        assertEquals(Outcome.Done, service.clean(t.id, CleanPlan(Selection.Saved(t.state.scenarios[0]))))
+        val mine = t.state.scenarios.single { it.name == "Weeknight" }
+        assertEquals(setOf("Weeknight", "Upstairs only"), t.state.scenarios.map { it.name }.toSet()); assertEquals(ground, mine.mapId); assertNotEquals(ground, t.state.scenarios.first { it != mine }.mapId)
+        assertEquals(Outcome.Done, service.clean(t.id, CleanPlan(Selection.Saved(mine))))
         assertEquals(obj("act" to "start", "content" to obj("type" to "qcClean", "value" to "5773")), last("clean_V2"))
         assertEquals(Activity.Cleaning, service.named("T20 Omni").state.activity)
         assertFalse(Capability.SavedScenarios in service.named("Ozmo 920").capabilities)
         assertIs<Outcome.Failed>(service.clean(service.named("Ozmo 920").id, CleanPlan(Selection.Saved(t.state.scenarios[0]))))
+    }
+
+    @Test fun scenariosAreFoundWhateverTheAnswerLooksLike() = with { service ->
+        fun names(robot: String) = service.named(robot).state.scenarios.map { it.name }.toSet()
+        val both = setOf("Weeknight", "Upstairs only")
+        for ((did, robot) in listOf("t20-0001" to "T20 Omni", "n20-0001" to "N20")) {
+            val id = service.named(robot).id; assertEquals(both, names(robot), robot)
+            control("scene-style/$did/none"); service.readScenarios(id); assertEquals(emptySet(), names(robot)); assertNull(service.named(robot).state.scenariosUnread)
+            control("scene-style/$did/old"); service.readScenarios(id); assertEquals(both, names(robot), "$robot, older firmware")
+            control("scene-style/$did/refused"); service.readScenarios(id); assertNotNull(service.named(robot).state.scenariosUnread)
+            control("scene-style/$did/usual"); service.refresh(id); assertEquals(both, names(robot)); assertNull(service.named(robot).state.scenariosUnread)
+        }
+        assertNull(service.named("Ozmo 920").state.scenariosUnread); assertFalse(Capability.SavedScenarios in service.named("Ozmo 920").capabilities)
+    }
+
+    @Test fun scenariosAreFoundWhereverTheRobotPutsThem() = with { service ->
+        val missed = mutableListOf<String>()
+        for ((did, robot) in listOf("n20-0001" to "N20", "t20-0001" to "T20 Omni")) for (style in listOf("older-type", "flat", "no-content", "bare")) {
+            val r = service.named(robot); val map = r.state.maps.first { it.active }.id
+            control("scene-style/$did/none"); service.readScenarios(r.id); assertEquals(emptyList(), service.named(robot).state.scenarios)
+            control("scene-style/$did/$style"); service.readScenarios(r.id); val s = service.named(robot).state
+            if (s.scenariosUnread != null || s.scenarios.singleOrNull { it.name == "Weeknight" && it.mapId == map }?.id != "5773") missed += "$robot, $style"
+        }
+        assertEquals(emptyList(), missed)
+        // Found by the last way of asking, and still started by its number as text.
+        val t = service.named("T20 Omni"); assertEquals(Outcome.Done, service.clean(t.id, CleanPlan(Selection.Saved(t.state.scenarios.first { it.name == "Weeknight" }))))
+        assertEquals("5773", (last("clean_V2")["content"] as JsonObject).text("value"))
+    }
+
+    @Test fun aScenarioThatCannotRunSaysWhy() = with { service ->
+        val t = service.named("T20 Omni").id
+        control("scene-style/t20-0001/invalid"); service.readScenarios(t); val old = service.named("T20 Omni").state
+        assertEquals(listOf("Old rooms"), old.scenariosOff.map { it.name }); assertEquals(emptyList(), old.scenarios)
+        control("scene-style/t20-0001/elsewhere"); service.readScenarios(t); val s = service.named("T20 Omni").state
+        assertEquals(listOf("Upstairs only"), s.scenarios.map { it.name }); assertEquals(emptyList(), s.scenariosOff)
+    }
+
+    @Test fun copiedDetailsHoldEveryAnswer() = with { service ->
+        val t = service.named("T20 Omni").id
+        control("scene-style/t20-0001/none"); service.readScenarios(t); val asked = service.named("T20 Omni").state.scenariosRaw!!.lines()
+        assertEquals(3, asked.size, asked.toString()); assertTrue(asked[0].startsWith("asked {\"type\":\"1,2,4\"}: ")); assertTrue(asked[1].startsWith("asked {\"type\":\"1,2\"}: ")); assertTrue(asked[2].startsWith("asked without a type: "))
+        assertTrue(asked.all { "\"code\":0" in it && "\"data\":[]" in it }, asked.toString())
+        control("scene-style/t20-0001/refused"); service.readScenarios(t); assertEquals(3, service.named("T20 Omni").state.scenariosRaw!!.lines().count { "bad format" in it })
+        // One good answer is enough: nothing more is asked.
+        control("scene-style/t20-0001/usual"); val n = count("getQuickCommand"); service.readScenarios(t); assertEquals(n + 1, count("getQuickCommand"))
+    }
+
+    /** What ECOVACS HOME sends for a new scenario has never been published whole, so it is kept word for word when it passes by. */
+    @Test fun learnsFromWhatEcovacsHomeSends() = with { service ->
+        fun home(command: String, data: String) = control("robot/t20-0001/other-phone/$command/" + java.net.URLEncoder.encode(data, "UTF-8").replace("+", "%20"))
+        fun now() = service.named("T20 Omni").state
+        until("no live updates") { count("mqtt-connect") > 0 }; delay(1_000)
+        control("scene-style/t20-0001/home-only"); service.readScenarios(service.named("T20 Omni").id); assertEquals(emptyList(), now().scenarios)
+        home("setQuickCommand", """{"made":"up","content":"1,3,,1,0,30,1,0"}""")
+        until("not kept") { now().scenariosHeard.orEmpty().let { "\"made\":\"up\"" in it && "rcp not support" in it } }
+        assertFalse("t20-0001" in now().scenariosHeard!!, "a device id in text meant for sharing")
+        // Asked in a way this app doesn't know, the robot does list them. From then on this app asks that way too.
+        home("getQuickCommand", """{"type":"1,2,3"}"""); until("not learnt") { now().scenarios.any { it.name == "Weeknight" } }
+        assertEquals("1,2,3", last("getQuickCommand").text("type")); assertFalse("home sent getBattery" in now().scenariosHeard!!)
     }
 
     private val two = listOf(Zone(1600f, 2000f, 2600f, 1000f), Zone(5400f, 3000f, 6400f, 2000f))

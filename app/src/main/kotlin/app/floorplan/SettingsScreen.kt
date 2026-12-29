@@ -232,6 +232,7 @@ private fun Schedules(robot: Robot, free: Boolean, onSave: (Schedule) -> Unit, o
                     } else Text("Once", style = Type.small)
                 }
                 Text((robot.otherClean(x) ?: if (x.roomIds.isEmpty()) "Whole home" else if (floor != null) (if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms") else x.roomIds.joinToString { names[it] ?: "Room $it" }) + floor?.let { " on ${it.name}" }.orEmpty(), style = Type.small)
+                x.trouble()?.let { Problem(it) }
             }
             Toggle(x.enabled, Modifier.semantics { contentDescription = "%02d:%02d schedule".format(x.hour, x.minute) }, free) { onSave(x.copy(enabled = it)) }
         }

@@ -85,6 +85,8 @@ interface RobotService {
     suspend fun refresh(robot: RobotId)
     /** The robot's settings are on screen. Reads them again unless that was done a moment ago. */
     fun onSettings(robot: RobotId)
+    /** Reads the scenarios again, so one just made in ECOVACS HOME shows up. */
+    suspend fun readScenarios(robot: RobotId)
     /**
      * Applies options, sets edge deep clean when given, then starts. If any step fails nothing
      * later is sent, so a clean never starts with the wrong options.

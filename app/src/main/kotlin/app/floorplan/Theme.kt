@@ -24,8 +24,11 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -140,42 +143,49 @@ fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
     Column(modifier.fillMaxWidth().background(Ink.surface).padding(horizontal = 16.dp, vertical = 8.dp), content = content)
 
 @Composable
-fun Choice(text: String, chosen: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, tight: Boolean = false, role: Role = Role.RadioButton, onClick: () -> Unit) = Box(
+fun Choice(text: String, chosen: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, tight: Boolean = false, role: Role = Role.RadioButton, style: TextStyle = if (tight) Type.small else Type.body, onClick: () -> Unit) = Box(
     modifier.heightIn(min = 46.dp).background(if (chosen) Ink.main else Ink.surface)
-        .selectable(chosen, enabled = enabled, role = role, onClick = onClick).padding(horizontal = if (tight) 11.dp else 14.dp),
+        .selectable(chosen, enabled = enabled, role = role, onClick = onClick).padding(horizontal = if (tight) 3.dp else 14.dp),
     Alignment.Center,
-) { Text(text, style = (if (tight) Type.small else Type.body).copy(color = if (chosen) Ink.onMain else if (enabled) Ink.text else Ink.muted, fontWeight = FontWeight.Medium), maxLines = 1) }
+) { Text(text, style = style.copy(color = if (chosen) Ink.onMain else if (enabled) Ink.text else Ink.muted, fontWeight = FontWeight.Medium), maxLines = 1) }
+
+/**
+ * Choices of exactly the same width, whatever they say. Where the longest word wouldn't fit in its share, as on a
+ * narrow phone or with large text, all of them get the same smaller type instead of one word breaking in the middle.
+ */
+@Composable
+fun <T> Even(values: List<T>, label: (T) -> String, gap: Dp, modifier: Modifier, one: @Composable RowScope.(Int, T, TextStyle) -> Unit) = BoxWithConstraints(modifier.fillMaxWidth()) {
+    val style = Type.small.copy(fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+    val measurer = rememberTextMeasurer(); val density = LocalDensity.current; val names = values.map(label)
+    val fitted = remember(names, maxWidth, density, style) {
+        val room = with(density) { ((maxWidth - gap * (names.size - 1)) / names.size.coerceAtLeast(1) - 6.dp).toPx() }
+        val longest = names.flatMap { it.split(' ') }.maxOfOrNull { measurer.measure(it, style, softWrap = false).size.width } ?: 0
+        if (longest <= room) style else (room / longest * .98f).coerceIn(.6f, 1f).let { style.copy(fontSize = style.fontSize * it) }
+    }
+    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(gap), Alignment.Bottom) { values.forEachIndexed { i, v -> one(i, v, fitted) } }
+}
 
 /** One choice of a few short ones, side by side. */
 @Composable
-fun <T> Segments(values: List<T>, chosen: T?, label: (T) -> String, modifier: Modifier = Modifier, enabled: Boolean = true, onPick: (T) -> Unit) = Row(
-    modifier.fillMaxWidth(), Arrangement.spacedBy(3.dp),
-) {
-    values.forEach { v ->
+fun <T> Segments(values: List<T>, chosen: T?, label: (T) -> String, modifier: Modifier = Modifier, enabled: Boolean = true, onPick: (T) -> Unit) = Even(values, label, 3.dp, modifier) { _, v, style ->
         val on = v == chosen
         Box(
-            Modifier.weight(label(v).length + 1.5f).heightIn(min = 46.dp).background(if (on) Ink.main else Ink.field)
-                .selectable(on, enabled = enabled, role = Role.RadioButton) { onPick(v) },
+            Modifier.weight(1f).height(if (LocalDensity.current.fontScale > 1.15f) 60.dp else 46.dp).background(if (on) Ink.main else Ink.field)
+                .selectable(on, enabled = enabled, role = Role.RadioButton) { onPick(v) }.padding(horizontal = 3.dp),
             Alignment.Center,
-        ) { Text(label(v), style = Type.small.copy(color = if (on) Ink.onMain else if (enabled) Ink.text else Ink.muted, fontWeight = FontWeight.Medium), maxLines = 1) }
-    }
+        ) { Text(label(v), style = style.copy(color = if (on) Ink.onMain else if (enabled) Ink.text else Ink.muted), maxLines = 2) }
 }
 
 /** Choices standing side by side. When [rising], each is taller than the last, so stronger looks stronger. */
 @Composable
-fun <T> Bars(values: List<T>, chosen: T?, label: (T) -> String, rising: Boolean, modifier: Modifier = Modifier, enabled: (T) -> Boolean = { true }, onPick: (T) -> Unit) = Row(
-    modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.Bottom,
-) {
-    values.forEachIndexed { i, v ->
+fun <T> Bars(values: List<T>, chosen: T?, label: (T) -> String, rising: Boolean, modifier: Modifier = Modifier, enabled: (T) -> Boolean = { true }, onPick: (T) -> Unit) = Even(values, label, 6.dp, modifier) { i, v, style ->
         val on = v == chosen
         val part = if (rising && values.size > 1) .46f + .54f * i / (values.size - 1) else .7f
         Box(
-            // The longest word sets the width, so none breaks in the middle on a narrow phone.
-            Modifier.weight(label(v).split(' ').maxOf { it.length } + 5f).fillMaxHeight(part).background(if (on) Ink.main else Ink.surface)
-                .selectable(on, enabled = enabled(v), role = Role.RadioButton) { onPick(v) }.padding(horizontal = 3.dp, vertical = 14.dp),
+            Modifier.weight(1f).fillMaxHeight(part).background(if (on) Ink.main else Ink.surface)
+                .selectable(on, enabled = enabled(v), role = Role.RadioButton) { onPick(v) }.padding(horizontal = 3.dp, vertical = if (rising) 14.dp else 8.dp),
             Alignment.BottomCenter,
-        ) { Text(label(v), style = Type.small.copy(color = if (on) Ink.onMain else if (enabled(v)) Ink.text else Ink.line, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center), maxLines = 2) }
-    }
+        ) { Text(label(v), style = style.copy(color = if (on) Ink.onMain else if (enabled(v)) Ink.text else Ink.line), maxLines = if (rising) 2 else 3) }
 }
 
 /** How much life is left. Red only when it needs attention. */

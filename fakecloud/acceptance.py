@@ -171,9 +171,26 @@ def cleans_several_zones():
 
 @test
 def starts_a_scenario_from_ecovacs_home():
-    aim(); wait("Weeknight"); shot("scenario"); w = words(); assert "Patrol" not in w and "Upstairs only" not in w, w
+    aim(); assert not find("Weeknight"); tap("Scenario", exact=True); wait("Weeknight"); shot("scenario"); w = words(); assert not {"Patrol", "Upstairs only", "Old rooms"} & set(w), w
     tap("Weeknight"); wait("Start Weeknight"); assert not find("with edges") and not find("once"); mark = time.time(); tap("Start Weeknight"); wait("Pause")
     assert last("clean_V2") == {"act": "start", "content": {"type": "qcClean", "value": "5773"}}; assert not [e for e in sent(did=T20, since=mark) if e["name"].startswith("set")]; settle(); clear_rooms()
+
+@test
+def says_why_there_are_no_scenarios():
+    cloud(f"scene-style/{T20}/none"); aim(); tap("Scenario", exact=True); wait("The robot lists no scenarios", 20); shot("scenario-none"); assert find("Copy details")
+    cloud(f"scene-style/{T20}/refused"); tap("Scenario", exact=True); wait("didn't list its scenarios", 20); shot("scenario-refused")
+    cloud(f"scene-style/{T20}/usual"); tap("Scenario", exact=True); wait("Weeknight", 20); tap("Whole home"); wait("Clean whole home")
+    pick("Ozmo 920"); aim(); assert not find("Scenario", exact=True), words(); back(); pick("T20 Omni")
+
+@test
+def finds_scenarios_however_the_robot_lists_them():
+    aim()
+    for style in ("older-type", "bare", "flat", "no-content"):
+        cloud(f"scene-style/{T20}/none"); tap("Scenario", exact=True); wait("The robot lists no scenarios", 20)
+        cloud(f"scene-style/{T20}/{style}"); tap("Scenario", exact=True); wait("Weeknight", 20); assert find("Copy details"), words()
+    shot("scenario-found"); cloud(f"scene-style/{T20}/invalid"); tap("Scenario", exact=True); wait("Old rooms can't run", 20); shot("scenario-invalid")
+    cloud(f"scene-style/{T20}/elsewhere"); tap("Scenario", exact=True); wait("None for this map. Upstairs only is for", 20); shot("scenario-elsewhere"); assert find("Copy details")
+    cloud(f"scene-style/{T20}/usual"); tap("Scenario", exact=True); wait("Weeknight", 20); tap("Whole home"); wait("Clean whole home")
 
 @test
 def a_room_gets_its_own_settings():
@@ -344,8 +361,22 @@ def schedule_rooms_are_chosen_on_the_map():
 @test
 def scheduled_scenario_is_named():
     cloud(f"scene-sched/{T20}"); launch(); wait("Map tools", 20); settings(); reach("20:15"); shot("schedule-scenario"); assert "Weeknight" in words(), words()
-    tap("20:15"); wait("Edit schedule"); assert find("Copy schedule details") and not find("Whole home"), words(); shot("schedule-scenario-edit"); tap("Sat"); tap_at(*reach("Save schedule").middle); gone("Edit schedule")
-    s = next(x for x in state()["sched"] if x["sid"] == "9"); assert s["repeat"] == "0111111" and json.loads(s["content"]["jsonStr"]) == {"type": "qcClean", "content": "5773"}, s; back(); wait("Map tools")
+    tap("20:15"); wait("Edit schedule"); wait("Scenario", exact=True); assert find("Weeknight"), words(); shot("schedule-scenario-edit"); tap("Sat"); tap_at(*reach("Save schedule").middle); gone("Edit schedule")
+    s = next(x for x in state()["sched"] if x["sid"] == "9"); assert s["repeat"] == "0111111" and json.loads(s["content"]["jsonStr"]) == {"type": "qcClean", "content": "5773", "name": "Weeknight"}, s; back(); wait("Map tools")
+
+@test
+def schedules_a_scenario():
+    settings(); tap_at(*reach("Add schedule").middle); wait("New schedule"); tap("Scenario", exact=True); wait("Weeknight"); assert not find("Upstairs only"), words(); n = len(state()["sched"]); tap("Save schedule"); time.sleep(1); assert find("New schedule") and len(state()["sched"]) == n, "saved without a scenario"; tap("Weeknight"); time.sleep(.4); shot("schedule-new-scenario")
+    tap_at(*reach("Save schedule").middle); gone("New schedule"); new = state()["sched"][-1]; assert json.loads(new["content"]["jsonStr"]) == {"type": "qcClean", "content": "5773", "name": "Weeknight"}, new; back(); wait("Map tools")
+
+@test
+def a_schedule_that_wont_save_or_run_explains_itself():
+    cloud(f"odd-sched/{T20}"); cloud(f"sched-state/{T20}/1/2"); cloud(f"sched-style/{T20}/ignored"); launch(); wait("Map tools", 20); settings(); reach("18:45"); wait("Doesn't say what to clean"); shot("schedule-odd"); reach("Won't run: its rooms have changed", exact=False, up=True)
+    tap_at(*reach("Add schedule").middle); wait("New schedule"); tap_at(*reach("Save schedule").middle); wait("Copy schedule details", 30); cloud(f"sched-style/{T20}/usual"); assert find("isn't in its list", exact=False), words(); shot("schedule-refused"); back(); back(); wait("Map tools")
+
+@test
+def scenarios_are_named_on_the_main_screen():
+    clear_rooms(); tap("scenarios", exact=True); wait("Weeknight"); shot("scenario-direct"); tap("Weeknight"); wait("Start Weeknight"); aim(); tap("Whole home"); wait("Clean whole home")
 
 @test
 def rooms_can_be_renamed_split_and_merged():
