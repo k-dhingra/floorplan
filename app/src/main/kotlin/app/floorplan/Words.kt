@@ -45,7 +45,7 @@ fun Outcome.Failed.explain() = when (reason) {
     Outcome.Reason.NoNetwork -> "This phone has no internet connection. Nothing was sent."
     Outcome.Reason.RobotOffline -> "The robot isn't connected to Wi-Fi. Check that it's switched on."
     Outcome.Reason.NoReply -> "The robot didn't answer. Check what it's doing before trying again."
-    Outcome.Reason.Rejected -> "The robot refused: $detail"
+    Outcome.Reason.Rejected -> if (detail.startsWith("it said OK, but")) "The robot said OK, but" + detail.removePrefix("it said OK, but") else "The robot refused: $detail"
     Outcome.Reason.Unsupported -> "This robot doesn't support that."
     Outcome.Reason.WrongPassword -> "Ecovacs says that email or password is wrong for this region."
     Outcome.Reason.NotSignedIn -> "Sign in again to continue."

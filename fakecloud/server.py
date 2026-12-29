@@ -71,6 +71,7 @@ class Bot:
         self.voice_works, self.update_works, self.update, self.version = True, True, None, "1.7.8"
         self.scenes = [{"name": "Weeknight", "qcid": "5773", "type": 1, "mid": home.map_id, "content": "1,3,,1,0,30,1,0;1,2,,1,0,30,1,0"}, {"name": "Upstairs only", "qcid": "5469", "type": 1, "mid": "1298761990", "content": "1,0,,1,0,30,0,0"},
                        {"name": "Patrol", "qcid": "7001", "type": 2, "mid": home.map_id, "content": ""}]
+        self.sched_style, self.sched_before = "", None
         self.care = {}  # room number to "passes,suction,water"
         self.life = {"brush": [9000, 18000], "sideBrush": [1000, 9000], "heap": [6200, 9000]}
         if self.t20:
@@ -172,11 +173,21 @@ class Bot:
         return self.ok()
 
     # Newer robots answer only the _V2 pair, whose jsonStr nests what to clean one level deeper (official app, SchedV2).
-    def do_getSched(self, _): return (*UNSUPPORTED, None) if self.new_sched else self.ok(self.sched)
+    def do_getSched(self, _): return (*UNSUPPORTED, None) if self.new_sched else self.ok(self.sched_told())
     def do_getSched_V2(self, data):
         if not self.new_sched: return (*UNSUPPORTED, None)
         assert data == {"type": 1}, data
-        return self.ok([x | {"content": {"name": x["content"]["name"], "jsonStr": json.dumps(self.nest(json.loads(x["content"]["jsonStr"])))}} for x in self.sched])
+        return self.ok([x | {"content": {"name": x["content"]["name"], "jsonStr": json.dumps(self.nest(json.loads(x["content"]["jsonStr"])))}} for x in self.sched_told()])
+
+    def sched_told(self):
+        """ASSUMED ways a real robot may tell a saved schedule back: rooms in its own order, no days for a single run, or late."""
+        def told(x):
+            what = json.loads(x["content"]["jsonStr"])
+            if self.sched_style == "sorted" and "content" in what: what["content"] = ",".join(sorted(what["content"].split(","), key=int))
+            x = x | {"content": x["content"] | {"jsonStr": json.dumps(what)}}
+            return x | {"repeat": ""} if self.sched_style == "blank-once" and x["repeat"] == "0000000" else x
+        if self.sched_style == "late" and self.sched_before and time.time() < self.sched_before[0]: return self.sched_before[1]
+        return [told(x) for x in self.sched]
 
     @staticmethod
     def nest(what): return {"content": {"type": what["type"]} | ({"value": what["content"]} if "content" in what else {})}
@@ -191,6 +202,8 @@ class Bot:
     def do_setSched(self, data): return (*UNSUPPORTED, None) if self.new_sched else self.save_sched(data)
     def save_sched(self, data):
         data = dict(data); act = data.pop("act"); json.loads(data["content"]["jsonStr"])
+        if self.sched_style == "ignored": return self.ok()
+        self.sched_before = time.time() + 4, list(self.sched)
         self.sched = [x for x in self.sched if x["sid"] != data["sid"]] + ([] if act == "del" else [data])
         return self.ok()
 
@@ -682,6 +695,7 @@ class Cloud:
         elif part[0] == "missed-clean": self.bots[part[1]].missed()
         elif part[0] == "map-quiet": self.bots[part[1]].map_quiet = int(part[2])
         elif part[0] == "app-release": self.release = part[1]
+        elif part[0] == "sched-style": self.bots[part[1]].sched_style = part[2]
         elif part[0] == "voice-fails": self.bots[part[1]].voice_works = False
         elif part[0] == "update-ignored": self.bots[part[1]].update_works = False
         elif part[0] == "map-unfinished": self.bots[part[1]].unbuilt = True

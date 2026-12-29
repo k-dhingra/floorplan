@@ -41,6 +41,30 @@ class NewerRobotsTest {
         }
     }
 
+    /** A single run in several rooms, picked in no particular order. */
+    private fun savesWhenTold(style: String) = with("yes") { service ->
+        for ((did, name) in listOf("t20-0001" to "T20 Omni", "ozmo-0001" to "Ozmo 920", "n20-0001" to "N20")) {
+            control("sched-style/$did/$style")
+            val id = service.named(name).id
+            fun now() = service.named(name).state.schedules
+            val old = now().first { it.id == "2" }
+            assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(old.copy(enabled = true, hour = 18, minute = 45, roomIds = listOf(3, 0, 2)))), "$name edit")
+            now().first { it.id == "2" }.let { assertEquals(setOf(0, 2, 3), it.roomIds.toSet()); assertTrue(it.enabled && it.hour == 18 && it.days.none { d -> d }) }
+            assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(Schedule("", true, 6, 20, List(7) { false }, listOf(2, 1)))), "$name new")
+            assertEquals(3, now().size, name)
+        }
+    }
+    @Test fun savesAScheduleToldBackInRoomOrder() = savesWhenTold("sorted")
+    @Test fun savesAScheduleToldBackWithoutDays() = savesWhenTold("blank-once")
+    @Test fun savesAScheduleToldBackLate() = savesWhenTold("late")
+
+    @Test fun saysWhatTheRobotStillHasWhenItIgnoresASchedule() = with("yes") { service ->
+        control("sched-style/t20-0001/ignored")
+        val t = service.named("T20 Omni"); val old = t.state.schedules.first { it.id == "2" }
+        val edit = assertIs<Outcome.Failed>(service.change(t.id, Change.SaveSchedule(old.copy(enabled = true, hour = 18)))); assertTrue("09:00" in edit.detail && "off" in edit.detail, edit.detail)
+        val new = assertIs<Outcome.Failed>(service.change(t.id, Change.SaveSchedule(old.copy(id = "", hour = 5)))); assertTrue("isn't in its list" in new.detail, new.detail)
+    }
+
     @Test fun offersOnlyWhatTheHardwareHas() = with("yes") { service ->
         val station = setOf(Capability.EmptyDustbin, Capability.AutoEmpty, Capability.WashMop, Capability.DryMop, Capability.DryingDuration, Capability.WashInterval)
         val n20 = service.named("N20"); println("N20: ${n20.capabilities}")
@@ -129,6 +153,8 @@ class NewerRobotsTest {
         assertEquals(ground, now().schedules.first { it.id == "1" }.mapId)
         assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(Schedule("", true, 6, 5, List(7) { true }, listOf(2)))))
         assertEquals(up, now().schedules.first { it.hour == 6 }.mapId)
+        val sent = (json.parseToJsonElement(control("log")) as kotlinx.serialization.json.JsonArray).last { it.text("name") == "setSched_V2" } as kotlinx.serialization.json.JsonObject
+        assertEquals(1, sent["data"].num("index"), "the map's own slot")
     }
 
     @Test fun housekeeperRunsOnTheN20() = with("yes") { service ->

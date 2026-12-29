@@ -86,6 +86,8 @@ class EcovacsService(
         val requests = HashMap<String, String>()
         /** Schedules exactly as the robot sent them, so an edit keeps fields this app does not show. */
         val rawSchedules = HashMap<String, JsonObject>()
+        /** The number each saved map has on the robot. A new schedule names its map by this as well. */
+        var mapSlots = emptyMap<String, Int>()
         /** Uses getSched_V2 and setSched_V2, which nest what to clean one level deeper. */
         var newSchedules = false
         /** The kind of clean the robot says it is doing. */
@@ -790,6 +792,7 @@ class EcovacsService(
                 // With none marked, show the one last chosen by hand, or the only one there is.
                 val shown = current ?: if (u.map.id == null) all.firstOrNull { it.num("userUsing") == 1 } ?: all.singleOrNull() else null
                 if (shown != null || listed.isEmpty()) { u.map.use(shown.text("mid")); u.map.rotation = shown.num("angle") ?: 0 }
+                u.mapSlots = all.mapNotNull { m -> m.num("index")?.let { m.text("mid").orEmpty() to it } }.toMap()
                 u.map.maps = all.mapIndexed { i, it -> SavedMap(it.text("mid").orEmpty(), it.text("name")?.ifBlank { null } ?: "Map ${i + 1}", it === current, all.size > 3 && it.num("index") == 3) }
                 // A push says which map is in use now, but not what is on it.
                 if (name.startsWith("on") && u.map.id != before) scope.launch { readMap(u); publish() }
@@ -848,7 +851,8 @@ class EcovacsService(
         u.rawSchedules.clear()
         list.filterIsInstance<JsonObject>().forEach { raw -> raw.text("sid")?.let { u.rawSchedules[it] = raw } }
         u.state = u.state.copy(schedules = list.mapNotNull { e ->
-            val repeat = e.text("repeat")?.takeIf { it.length == 7 } ?: return@mapNotNull null
+            // A single run may come without its row of noughts. Leaving it out would look as if it had never been saved.
+            val repeat = e.text("repeat").orEmpty().let { if (it.all { c -> c == '0' }) "0000000" else it }.takeIf { it.length == 7 } ?: return@mapNotNull null
             val what = ((e as JsonObject)["content"] as? JsonObject).text("jsonStr")?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
             val inner = (what as? JsonObject)?.get("content") as? JsonObject // Only the newer form nests it.
             val rooms = if ((inner ?: what).text("type") == "spotArea") (if (inner != null) inner.text("value") else what.text("content")).orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() } else emptyList()
@@ -1361,7 +1365,7 @@ class EcovacsService(
             is Change.SaveSchedule -> saveSchedule(u, change.schedule)
             is Change.DeleteSchedule -> {
                 val raw = u.rawSchedules[change.id] ?: return Outcome.Failed(Outcome.Reason.Rejected, "that schedule no longer exists.")
-                schedule(u, JsonObject(raw + ("act" to JsonPrimitive("del")))) { change.id !in u.rawSchedules }
+                schedule(u, JsonObject(raw + ("act" to JsonPrimitive("del"))), { "it said OK, but the schedule is still in its list." }) { change.id !in u.rawSchedules }
             }
             is Change.MergeRooms -> rooms(u, { map -> listOf("setMapSet" to obj("act" to "merge", "mid" to map, "msid" to u.roomSet, "type" to "ar", "subsets" to change.ids.map { obj("mssid" to it.toString()) })) }) { before ->
                 u.map.rooms.size < before.size
@@ -1418,23 +1422,33 @@ class EcovacsService(
         val what = if (!known) before else if (s.roomIds.isEmpty()) JsonObject(before - list - "areaName" - "subtype" + ("type" to JsonPrimitive("auto")))
             else JsonObject(before - "areaName" + mapOf("type" to JsonPrimitive("spotArea"), list to JsonPrimitive(s.roomIds.joinToString(","))))
         val name = (old?.get("content") as? JsonObject).text("name") ?: "clean"
-        val base = old ?: obj("index" to 0, "trigger" to "app", "state" to 0, "mid" to u.map.id.orEmpty())
+        val base = old ?: obj("index" to (u.mapSlots[u.map.id] ?: 0), "trigger" to "app", "state" to 0, "mid" to u.map.id.orEmpty())
         val body = JsonObject(base + obj(
             "act" to if (old == null) "add" else "mod", "sid" to sid, "enable" to if (s.enabled) 1 else 0, "hour" to s.hour, "minute" to s.minute,
             "repeat" to (0..6).joinToString("") { if (s.days.getOrElse((it + 6) % 7) { false }) "1" else "0" },
             "content" to obj("name" to name, "jsonStr" to (if (u.newSchedules) JsonObject(whole + ("content" to what)) else what).toString()),
         ))
-        return schedule(u, body) { u.state.schedules.any { it.copy(id = "", mapId = null) == s.copy(id = "", mapId = null) } }
+        // The same clean, however the robot lists its rooms.
+        fun same(x: Schedule) = x.enabled == s.enabled && x.hour == s.hour && x.minute == s.minute && x.days == s.days && x.roomIds.toSet() == s.roomIds.toSet()
+        fun saved() = u.state.schedules.firstOrNull { it.id == sid }
+        return schedule(u, body, { val x = saved() ?: return@schedule "it said OK, but the schedule isn't in its list."
+            "it said OK, but it still has " + listOf("%02d:%02d".format(x.hour, x.minute), if (x.days.none { it }) "once" else "${x.days.count { it }} days a week",
+                if (x.roomIds.isEmpty()) "whole home" else if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms", if (x.enabled) "on" else "off").joinToString() + "." }) {
+            // A robot may number a new one itself.
+            saved()?.let(::same) ?: (old == null && u.state.schedules.any(::same))
+        }
     }
 
-    private suspend fun schedule(u: RobotUnit, body: JsonObject, confirmed: () -> Boolean): Outcome {
+    /** [instead] says what the robot has when that isn't what was asked for. */
+    private suspend fun schedule(u: RobotUnit, body: JsonObject, instead: () -> String, confirmed: () -> Boolean): Outcome {
         send(u, if (u.newSchedules) "setSched_V2" else "setSched", body).let { if (it is Outcome.Failed) return it }
-        repeat(4) {
-            delay(400)
-            askSchedules(u)
-            if (confirmed()) return Outcome.Done
+        // Real robots can take several seconds to list what they have just accepted.
+        var read = false
+        for (wait in listOf(400L, 600L, 1_000L, 1_500L, 2_000L, 3_000L)) {
+            delay(wait)
+            if (askSchedules(u) is Outcome.Done) { read = true; if (confirmed()) return Outcome.Done }
         }
-        return Outcome.Failed(Outcome.Reason.Rejected, "the schedule didn't change.")
+        return Outcome.Failed(Outcome.Reason.Rejected, if (read) instead() else "it said OK, but didn't answer when asked for its schedules. Go back and check the list.")
     }
 
     private suspend fun boundaries(u: RobotUnit, map: String, kind: BoundaryKind, args: JsonObject, confirmed: () -> Boolean): Outcome {
