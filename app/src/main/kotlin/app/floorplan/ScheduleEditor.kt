@@ -1,8 +1,11 @@
 package app.floorplan
 
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -14,10 +17,13 @@ import kotlinx.coroutines.launch
 
 val dayNames = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
-fun Schedule.summary(names: Map<Int, String>): String {
+/** What it cleans when that isn't the whole home or chosen rooms, by name when the robot lists it as a scenario. */
+fun Robot.otherClean(s: Schedule): String? = s.other?.let { o -> state.scenarios.firstOrNull { it.id == o.value }?.name ?: "Set in ECOVACS HOME" }
+
+fun Schedule.summary(names: Map<Int, String>, other: String? = null): String {
     val chosen = dayNames.filterIndexed { i, _ -> days.getOrElse(i) { false } }
     val on = if (chosen.size == 7) "Every day" else chosen.joinToString().ifEmpty { "Once" }
-    return "$on, " + if (roomIds.isEmpty()) "whole home" else roomIds.joinToString { names[it] ?: "room $it" }
+    return "$on, " + if (other != null) other else if (roomIds.isEmpty()) "whole home" else roomIds.joinToString { names[it] ?: "room $it" }
 }
 
 /** The map this schedule cleans, when that isn't the one in use. */
@@ -59,10 +65,25 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
             val rooms = robot.map?.rooms.orEmpty()
             val floor = robot.otherFloor(start)
             // The rooms on screen belong to another map, so choosing among them would clean the wrong ones.
-            if (floor != null) Text("Cleans ${if (start.roomIds.isEmpty()) "the whole of ${floor.name}" else "chosen rooms on ${floor.name}"}. Switch to that map to change its rooms.", style = Type.small)
+            val other = robot.otherClean(start)
+            if (other != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(if (other == "Set in ECOVACS HOME") "Clean" else "Scenario", style = Type.heading)
+                    Text(other, style = Type.body)
+                    Text("You can change when this runs, but not what it cleans.", style = Type.small)
+                }
+                QuietButton("Copy schedule details", Modifier.fillMaxWidth()) { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Schedule", start.other?.raw.orEmpty())) }
+            } else if (floor != null) Text("Cleans ${if (start.roomIds.isEmpty()) "the whole of ${floor.name}" else "chosen rooms on ${floor.name}"}. Switch to that map to change its rooms.", style = Type.small)
             else Picker("Clean", listOf(false, true), some, { if (it) "Chosen rooms" else "Whole home" }, rooms.isNotEmpty()) { some = it }
-            if (some && floor == null) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                rooms.forEach { r -> Choice(r.name, r.id in draft.roomIds, role = Role.Checkbox) { draft = draft.copy(roomIds = if (r.id in draft.roomIds) draft.roomIds - r.id else draft.roomIds + r.id) } }
+            if (some && floor == null && other == null) {
+                fun toggle(id: Int) { draft = draft.copy(roomIds = if (id in draft.roomIds) draft.roomIds - id else draft.roomIds + id) }
+                robot.map?.let { map ->
+                    MapCanvas(map, Modifier.fillMaxWidth().height(320.dp).background(Ink.surface), selected = draft.roomIds, showTrace = false, pickable = true, docked = robot.state.onDock, still = true,
+                        onTap = { p -> map.rooms.lastOrNull { it.contains(p) }?.let { toggle(it.id) } })
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rooms.forEach { r -> Choice(r.name, r.id in draft.roomIds, role = Role.Checkbox) { toggle(r.id) } }
+                }
             }
             SwitchRow("On", draft.enabled) { draft = draft.copy(enabled = it) }
             problem?.let { Problem(it) }

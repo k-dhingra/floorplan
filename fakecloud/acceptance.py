@@ -334,6 +334,20 @@ def schedules_can_be_added_edited_and_deleted():
     tap_at(*reach("Once", up=True).middle); wait("Edit schedule"); tap_at(*reach("Delete schedule").middle); gone("Edit schedule"); assert [x["sid"] for x in state()["sched"]].count("2") == 0; back()
 
 @test
+def schedule_rooms_are_chosen_on_the_map():
+    settings(); tap_at(*reach("Add schedule").middle); wait("New schedule"); assert not find("Map. ", exact=False); tap("Chosen rooms"); m = wait("Map. ", exact=False); time.sleep(1.5)
+    x, y = m.middle; tap_at(x, y); time.sleep(.5); picked = [w for w in words() if w.startswith("Map. ") and ", selected" in w]; assert picked, words(); shot("schedule-map")
+    swipe(x, y, x, y - 500, 500); time.sleep(.6); shot("schedule-map-scrolled"); assert find("Map. ", exact=False) is None or find("Map. ", exact=False).middle[1] < y - 150, "dragging on the map must scroll the page"
+    tap_at(*reach("Save schedule").middle); gone("New schedule"); new = json.loads(state()["sched"][-1]["content"]["jsonStr"]); assert new["type"] == "spotArea" and len(new["content"].split(",")) == 1, new
+    back(); wait("Map tools")
+
+@test
+def scheduled_scenario_is_named():
+    cloud(f"scene-sched/{T20}"); launch(); wait("Map tools", 20); settings(); reach("20:15"); shot("schedule-scenario"); assert "Weeknight" in words(), words()
+    tap("20:15"); wait("Edit schedule"); assert find("Copy schedule details") and not find("Whole home"), words(); shot("schedule-scenario-edit"); tap("Sat"); tap_at(*reach("Save schedule").middle); gone("Edit schedule")
+    s = next(x for x in state()["sched"] if x["sid"] == "9"); assert s["repeat"] == "0111111" and json.loads(s["content"]["jsonStr"]) == {"type": "qcClean", "content": "5773"}, s; back(); wait("Map tools")
+
+@test
 def rooms_can_be_renamed_split_and_merged():
     tap("Map tools"); tap("Edit rooms"); wait("Tap one room"); left, right, y = wait("Kitchen", exact=True).middle[0], wait("Dining", exact=True).middle[0], wait("Lounge", exact=True).middle[1]
     room("Lounge"); wait("Rename Lounge"); tap("Rename Lounge"); tap("Lounge"); type_in("2"); tap("Save"); until(lambda: state()["rooms"]["2"][0] != "Lounge", "not renamed"); wait("Tap one room", 20)

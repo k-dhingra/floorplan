@@ -223,7 +223,7 @@ private fun Schedules(robot: Robot, free: Boolean, onSave: (Schedule) -> Unit, o
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).clickable(onClickLabel = "Edit", onClick = { onEdit(x) }).padding(vertical = 10.dp), Arrangement.spacedBy(4.dp)) {
                 Text("%02d:%02d".format(x.hour, x.minute), style = Type.title.copy(color = if (x.enabled) Ink.text else Ink.muted))
-                Row(Modifier.semantics(mergeDescendants = true) { contentDescription = x.summary(if (floor == null) names else emptyMap()) }, Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
+                Row(Modifier.semantics(mergeDescendants = true) { contentDescription = x.summary(if (floor == null) names else emptyMap(), robot.otherClean(x)) }, Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
                     if (x.days.any { it }) dayNames.forEachIndexed { i, day ->
                         val on = x.days.getOrElse(i) { false }
                         Box(Modifier.size(24.dp).background(if (on && x.enabled) Ink.lit else if (on) Ink.rule else androidx.compose.ui.graphics.Color.Transparent), Alignment.Center) {
@@ -231,7 +231,7 @@ private fun Schedules(robot: Robot, free: Boolean, onSave: (Schedule) -> Unit, o
                         }
                     } else Text("Once", style = Type.small)
                 }
-                Text((if (x.roomIds.isEmpty()) "Whole home" else if (floor != null) (if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms") else x.roomIds.joinToString { names[it] ?: "Room $it" }) + floor?.let { " on ${it.name}" }.orEmpty(), style = Type.small)
+                Text((robot.otherClean(x) ?: if (x.roomIds.isEmpty()) "Whole home" else if (floor != null) (if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms") else x.roomIds.joinToString { names[it] ?: "Room $it" }) + floor?.let { " on ${it.name}" }.orEmpty(), style = Type.small)
             }
             Toggle(x.enabled, Modifier.semantics { contentDescription = "%02d:%02d schedule".format(x.hour, x.minute) }, free) { onSave(x.copy(enabled = it)) }
         }

@@ -856,8 +856,10 @@ class EcovacsService(
             val what = ((e as JsonObject)["content"] as? JsonObject).text("jsonStr")?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
             val inner = (what as? JsonObject)?.get("content") as? JsonObject // Only the newer form nests it.
             val rooms = if ((inner ?: what).text("type") == "spotArea") (if (inner != null) inner.text("value") else what.text("content")).orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() } else emptyList()
+            val kind = (inner ?: what).text("type")
+            val other = if (kind == null || kind == "auto" || kind == "spotArea") null else OtherClean(kind, if (inner != null) inner.text("value") else what.text("content"), what.toString())
             // The robot's string starts on Sunday.
-            Schedule(e.text("sid").orEmpty(), e.on("enable") ?: false, e.num("hour") ?: 0, e.num("minute") ?: 0, (1..7).map { repeat[it % 7] == '1' }, rooms, e.text("mid")?.ifEmpty { null })
+            Schedule(e.text("sid").orEmpty(), e.on("enable") ?: false, e.num("hour") ?: 0, e.num("minute") ?: 0, (1..7).map { repeat[it % 7] == '1' }, rooms, e.text("mid")?.ifEmpty { null }, other)
         })
     }
 
@@ -1433,7 +1435,7 @@ class EcovacsService(
         fun saved() = u.state.schedules.firstOrNull { it.id == sid }
         return schedule(u, body, { val x = saved() ?: return@schedule "it said OK, but the schedule isn't in its list."
             "it said OK, but it still has " + listOf("%02d:%02d".format(x.hour, x.minute), if (x.days.none { it }) "once" else "${x.days.count { it }} days a week",
-                if (x.roomIds.isEmpty()) "whole home" else if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms", if (x.enabled) "on" else "off").joinToString() + "." }) {
+                if (x.other != null) "the same clean" else if (x.roomIds.isEmpty()) "whole home" else if (x.roomIds.size == 1) "1 room" else "${x.roomIds.size} rooms", if (x.enabled) "on" else "off").joinToString() + "." }) {
             // A robot may number a new one itself.
             saved()?.let(::same) ?: (old == null && u.state.schedules.any(::same))
         }

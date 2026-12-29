@@ -695,6 +695,8 @@ class Cloud:
         elif part[0] == "missed-clean": self.bots[part[1]].missed()
         elif part[0] == "map-quiet": self.bots[part[1]].map_quiet = int(part[2])
         elif part[0] == "app-release": self.release = part[1]
+        elif part[0] == "scene-sched":  # ASSUMED form of a scenario scheduled in ECOVACS HOME: named like clean_V2 names it. Not seen from a real robot.
+            b = self.bots[part[1]]; b.sched.append({"sid": "9", "enable": 1, "repeat": "0111110", "hour": 20, "minute": 15, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": json.dumps({"type": "qcClean", "content": "5773"})}})
         elif part[0] == "sched-style": self.bots[part[1]].sched_style = part[2]
         elif part[0] == "voice-fails": self.bots[part[1]].voice_works = False
         elif part[0] == "update-ignored": self.bots[part[1]].update_works = False

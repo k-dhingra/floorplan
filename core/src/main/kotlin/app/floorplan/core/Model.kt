@@ -139,7 +139,11 @@ data class Schedule(
     val days: List<Boolean>, val roomIds: List<Int>,
     /** The map its rooms belong to, when the robot says. */
     val mapId: String? = null,
+    /** Set when it cleans something other than the whole home or chosen rooms. Its content is kept as it is. */
+    val other: OtherClean? = null,
 )
+/** [value] is the scenario's id when it is a scenario. [raw] is the robot's own description. */
+data class OtherClean(val kind: String, val value: String?, val raw: String)
 /** A clean set up in ECOVACS HOME and kept on the robot. [mapId] is null when it fits any map. */
 data class Scenario(val id: String, val name: String, val mapId: String?)
 

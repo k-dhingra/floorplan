@@ -65,6 +65,16 @@ class NewerRobotsTest {
         val new = assertIs<Outcome.Failed>(service.change(t.id, Change.SaveSchedule(old.copy(id = "", hour = 5)))); assertTrue("isn't in its list" in new.detail, new.detail)
     }
 
+    @Test fun aScheduledScenarioIsNotCalledWholeHomeAndSurvivesAnEdit() = with("yes") { service ->
+        control("scene-sched/t20-0001")
+        val id = service.named("T20 Omni").id; service.refresh(id)
+        fun now() = service.named("T20 Omni").state.schedules.first { it.id == "9" }
+        val was = assertNotNull(now().other); assertEquals("5773", was.value)
+        assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(now().copy(enabled = false, hour = 21))))
+        assertEquals(was, now().other); assertTrue(!now().enabled && now().hour == 21)
+        assertTrue(service.named("T20 Omni").state.schedules.filter { it.id != "9" }.all { it.other == null })
+    }
+
     @Test fun offersOnlyWhatTheHardwareHas() = with("yes") { service ->
         val station = setOf(Capability.EmptyDustbin, Capability.AutoEmpty, Capability.WashMop, Capability.DryMop, Capability.DryingDuration, Capability.WashInterval)
         val n20 = service.named("N20"); println("N20: ${n20.capabilities}")

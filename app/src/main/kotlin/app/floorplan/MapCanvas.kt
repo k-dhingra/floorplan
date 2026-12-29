@@ -112,6 +112,8 @@ fun MapCanvas(
     marked: Boundary? = null, showTrace: Boolean = true, pickable: Boolean = false, docked: Boolean = false,
     /** The draft that buttons act on, when there are several. */
     active: Int = 0,
+    /** Inside a scrolling page: one finger scrolls the page, two still move and zoom the map. */
+    still: Boolean = false,
     onDraft: (Int, Draft) -> Unit = { _, _ -> }, onTap: (Point) -> Unit = {},
 ) {
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -188,7 +190,8 @@ fun MapCanvas(
                                     a = if (part != 1) Point(d.a.x + dx, d.a.y + dy) else d.a,
                                     b = if (part != 0) Point(d.b.x + dx, d.b.y + dy) else d.b,
                                 ))
-                            } else {
+                            } else if (still && event.changes.size == 1) continue
+                            else {
                                 val next = (zoom * event.calculateZoom()).coerceIn(1f, 6f)
                                 val centre = event.calculateCentroid(false).takeIf { it.isSpecified } ?: Offset.Zero
                                 val middle = Offset(size.width / 2f, size.height / 2f)
