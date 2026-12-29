@@ -28,13 +28,29 @@ n = next(x for x in screen() if "llow from this source" in x.text or "llow" in x
 if not find("App update"): back()
 wait("doesn't match what was published", 60); shot("app-update-damaged"); assert version() == old; print("ok   a damaged file is refused")
 
-cloud("app-release/good"); launch(to_map=False); wait("Floorplan 99.0.0 is available", 40); shot("app-update-notice"); tap("See update"); tap_at(*reach("Update Floorplan").middle)
-end = time.time() + 90; asked = False
-while version() == old and time.time() < end:
-    n = next((x for x in screen() if x.text in ("Update", "Install")), None)
-    if n: asked = True; shot("app-update-confirm"); tap_at(*n.middle)
-    time.sleep(1)
-assert version() == "99.0.0", words(); print("ok   installed", "after Android asked" if asked else "without Android asking")
-until(lambda: "Floorplan 99.0.0 is installed" in notes(), "no notification", 20)
+def home(): adb("shell", "input", "keyevent", "3"); time.sleep(1)
+def begin(kind):
+    """Starts an update and leaves the app."""
+    cloud("app-release/" + kind); launch(to_map=False); wait("Floorplan 99.0.0 is available", 40); shot("app-update-notice"); tap("See update"); tap_at(*reach("Update Floorplan").middle); wait("You can leave the app"); shot("app-update-downloading"); home()
+def fresh():
+    """Back to the older version with nobody signed out."""
+    print(subprocess.run([ADB, "-s", SERIAL, "install", "-r", "-d", str(APK)], capture_output=True, text=True).stdout.strip()); assert version() == old
+def installed(): until(lambda: version() == "99.0.0", "never installed", 90); until(lambda: "Floorplan 99.0.0 is installed" in notes(), "no notification", 20)
+
+begin("slow"); until(lambda: "Downloading Floorplan 99.0.0" in notes(), "no progress shown", 10); adb("shell", "cmd", "statusbar", "expand-notifications"); time.sleep(1.5); shot("app-update-progress"); adb("shell", "cmd", "statusbar", "collapse"); assert version() == old
+installed(); assert len(sent("app.apk")) == 2, sent("app.apk"); print("ok   downloads and installs from the home screen")
 launch(to_map=False); wait("Open T20 Omni", 40); assert not find("is available", exact=False); print("ok   still signed in, nothing more to install")
+
+fresh(); begin("slow"); adb("shell", "input", "keyevent", "187"); time.sleep(1.5); swipe(540, 1200, 540, 200, 200); time.sleep(1); home(); assert "Downloading Floorplan" in notes(), "stopped when swiped away"
+installed(); print("ok   carries on after being swiped away")
+
+fresh(); n = len(sent("app.apk")); begin("drops"); installed(); at = [e["data"] for e in sent("app.apk")][n:]; assert len(at) >= 3 and at == sorted(at) and at[1] > 0, at; print("ok   resumes after dropped connections", at)
+
+adb("shell", "cmd", "package", "set-silent-updates-policy", "--throttle-time", "86400")
+try:
+    fresh(); begin("slow"); until(lambda: "is ready to install" in notes(), "never asked", 90); assert version() == old and "Downloading Floorplan" not in notes()
+    launch_again = adb("shell", "am", "start", "-W", "-n", f"{APP}/app.floorplan.MainActivity"); wait("Version 99.0.0 is downloaded"); shot("app-update-ready"); home()
+    adb("shell", "cmd", "statusbar", "expand-notifications"); tap("Floorplan 99.0.0 is ready to install"); press("Cancel"); until(lambda: find("Update Floorplan") or adb("shell", "am", "start", "-W", "-n", f"{APP}/app.floorplan.MainActivity") and find("Update Floorplan"), "not offered again"); assert version() == old
+    tap("Update Floorplan"); wait("You can leave the app"); home(); until(lambda: "is ready to install" in notes(), "never asked", 90); adb("shell", "cmd", "statusbar", "expand-notifications"); tap("Floorplan 99.0.0 is ready to install"); time.sleep(1); shot("app-update-confirm"); press("Update", "Install"); installed(); print("ok   asks through a notification when Android wants a yes")
+finally: adb("shell", "cmd", "package", "set-silent-updates-policy", "--reset")
 cloud("app-release/none")

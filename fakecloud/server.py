@@ -739,7 +739,17 @@ class Web(BaseHTTPRequestHandler):
             if url.path == "/github/app.apk":
                 data = apk.read_bytes()
                 if kind == "damaged": data = data[:-1] + bytes([data[-1] ^ 1])
-                self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+                start = int((self.headers.get("Range") or "bytes=0-")[6:-1]); part = data[start:]; cloud.note("app.apk", start)
+                self.send_response(206 if start else 200); self.send_header("Content-Length", str(len(part)))
+                if start: self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.end_headers()
+                if kind in ("slow", "drops"):  # twenty seconds in all; "drops" loses the connection a third of the way each time
+                    step = len(data) // 100
+                    for i in range(0, len(part), step):
+                        if kind == "drops" and i > len(data) // 3: self.close_connection = True; return
+                        self.wfile.write(part[i:i + step]); time.sleep(.2)
+                else: self.wfile.write(part)
+                return
             if kind == "none": return self.reply({"message": "Not Found"}, 404)
             return self.reply({"tag_name": "v99.0.0", "body": "Scenarios and voices.", "assets": [{"name": "Floorplan-99.0.0.apk", "size": apk.stat().st_size, "digest": "sha256:" + hashlib.sha256(apk.read_bytes()).hexdigest(), "browser_download_url": f"http://{self.headers['Host']}/github/app.apk"}]})
         if url.path == "/pic.png":
