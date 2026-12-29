@@ -9,7 +9,8 @@ from phone import *
 
 SERIAL = sys.argv[1] if len(sys.argv) > 1 else "emulator-5580"
 phone.adb.__kwdefaults__["serial"] = SERIAL
-APK = ROOT / "app/build/outputs/apk/debug/app-debug.apk"
+# Set APK to test another build, such as the shrunk one from :app:assembleTrial.
+APK = Path(os.environ.get("APK") or ROOT / "app/build/outputs/apk/debug/app-debug.apk")
 def version(): return re.search(r"versionName=(\S+)", adb("shell", "dumpsys", "package", APP)).group(1)
 def press(*labels):
     n = until(lambda: next((x for x in screen() if x.text in labels), None), f"none of {labels}: {words()}", 25); tap_at(*n.middle); time.sleep(1)

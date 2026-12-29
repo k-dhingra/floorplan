@@ -5,6 +5,8 @@ import java.text.DateFormat
 import java.util.Date
 
 val Robot.isOut get() = state.activity in setOf(Activity.Cleaning, Activity.Paused, Activity.Returning, Activity.WashingMop)
+/** It has said what it is doing, and it is free to be sent somewhere. */
+val Robot.ready get() = state.reach == Reach.Online && state.activity != null && !isOut
 fun Robot.can(c: Capability) = c in capabilities
 /** Asked, reachable as far as anyone knows, and still no word on what it is doing. */
 val Robot.isSilent get() = asked && state.activity == null && state.reach != Reach.Offline
@@ -73,6 +75,7 @@ fun Robot.status(link: Link): Pair<String, Boolean> {
         state.reach == Reach.Offline -> "Not connected to Wi-Fi" + state.lastHeardAt?.let { " since ${clock(it)}" }.orEmpty() to true
         isSilent -> "Not answering" to true
         link is Link.Retrying -> "Reconnecting to Ecovacs" to false
+        lastSeen != null -> "Checking status. Last seen: ${lastSeen!!.activity.label().lowercase()}" + lastSeen!!.battery?.let { ", $it%" }.orEmpty() to false
         else -> doing() + charge to false
     }
 }

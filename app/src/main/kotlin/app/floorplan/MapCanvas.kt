@@ -129,6 +129,8 @@ fun MapCanvas(
     val latestDraft by rememberUpdatedState(onDraft)
 
     val relief by produceState<Relief?>(null, map.raster, map.rooms, quarter, size == IntSize.Zero) {
+        // A map arriving in pieces is modelled once they have settled, not once for each.
+        if (value != null) delay(150)
         value = if (size == IntSize.Zero) null else map.raster?.let { r -> withContext(Dispatchers.Default) { Relief.of(r, map.rooms, quarter) } }
     }
     var drawn by remember { mutableStateOf<Drawn?>(null) }

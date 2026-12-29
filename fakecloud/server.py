@@ -520,6 +520,7 @@ class Mqtt(socketserver.StreamRequestHandler):
                     while at < len(body):
                         n = struct.unpack(">H", body[at:at + 2])[0]; fields.append(body[at + 2:at + 2 + n].decode()); at += 2 + n
                     client, user, token = fields[0], fields[1], fields[2]
+                    time.sleep(self.server.cloud.delay[0])
                     if self.server.cloud.owners.get(token) != user or broker.refuse or self.server.cloud.tokens.get(token, 0) < time.time() or not client.startswith(user + "@ecouser/"):
                         self.wfile.write(b"\x20\x02\x00\x05"); return
                     with broker.lock: old, broker.clients[client], me = broker.clients.get(client), (self.connection, []), client
@@ -559,6 +560,7 @@ class Cloud:
         self.reset_code, self.tickets = {}, {}
         self.login_error, self.login_style = None, False
         self.broker.refuse, self.speed = False, 1
+        self.delay = (0, 0)  # seconds for Ecovacs to answer, and for a robot to
         self.expected, self.arrived, self.wifi_key, self.setup = set(), {}, None, "MQ_APMS"
         self.spare = Bot(self, "ozmo-0002", "yna5xi", "New Ozmo", "DEEBOT OZMO 950", homes()[1])
         self.bots = {b.did: b for b in (Bot(self, "t20-0001", "p1jij8", "T20 Omni", "DEEBOT T20 OMNI", first), Bot(self, "ozmo-0001", "vi829v", "Ozmo 920", "DEEBOT OZMO 920", second), Bot(self, "ozmo-0009", "vi829v", "Beach robot", "DEEBOT OZMO 920", homes()[1]))}
@@ -675,6 +677,8 @@ class Cloud:
         elif part[0] == "add-n20": self.bots["n20-0001"] = N20(self, "n20-0001", "kr0277", "N20", "DEEBOT N20", homes()[1]); self.bots["n20-0001"].housekeeper = part[1]
         # Like a real T20: sitting on its dock, yet reporting a place on the far side of the wall behind it.
         elif part[0] == "dock-drift": b = self.bots[part[1]]; b.dock, b.pos, b.angle = (300, 350), (300.0, 800.0), 90; b.push("onPos", b.where())
+        # A clean already well under way: the robot holds this many points of its path.
+        elif part[0] == "long-clean": b, n = self.bots[part[1]], int(part[2]); b.leave("auto", [(500, 500), (4000, 3000)] * 500); b.trace = [((900 if len(part) > 3 else 500) + i % 40 * 50, 500 + i // 40 * 25) for i in range(n)]
         elif part[0] == "missed-clean": self.bots[part[1]].missed()
         elif part[0] == "map-quiet": self.bots[part[1]].map_quiet = int(part[2])
         elif part[0] == "app-release": self.release = part[1]
@@ -693,6 +697,7 @@ class Cloud:
         elif part[0] == "login-error": self.login_error = part[1] if len(part) > 1 else None
         elif part[0] == "setup": self.setup = part[1]
         elif part[0] == "speed": self.speed = float(part[1])
+        elif part[0] == "delay": self.delay = (int(part[1]) / 1000, int(part[2]) / 1000)
         elif part[0] == "robot":
             bot, act = self.bots[part[1]], part[2]
             if act in ("online", "offline"): bot.online = act == "online"
@@ -723,6 +728,7 @@ class Web(BaseHTTPRequestHandler):
         cloud, url = self.server.cloud, urlparse(self.path)
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.server.control: return self.reply(cloud.control(url.path))
+        time.sleep(cloud.delay[url.path in ("/api/iot/devmanager.do", "/api/iot/endpoint/control")])
         if cloud.fail: cloud.fail -= 1; return self.reply({"error": "simulated"}, 503)
         q = dict(parse_qsl(url.query, keep_blank_values=True))
         if url.path.startswith(("/v1/private/", "/v2/private/")): return self.reply(cloud.login(url.path, q))

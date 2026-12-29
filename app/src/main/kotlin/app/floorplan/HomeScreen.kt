@@ -132,7 +132,7 @@ private fun RobotRoom(robot: Robot, link: Link, modifier: Modifier, onOpen: () -
                     SymbolButton(R.drawable.ic_into_dock, "Return to dock", enabled = !busy) { run { service.act(robot.id, Action.Dock) } }
                 }
                 // Passes are repeated from the robot so a quick start never changes its saved settings.
-                else -> MainButton("Clean all", enabled = activity != null, busy = busy) { run { service.clean(robot.id, CleanPlan(Selection.WholeHome, passes = robot.state.settings.passes ?: 1)) } }
+                else -> MainButton("Clean all", enabled = activity != null, busy = busy) { run { service.clean(robot.id, CleanPlan(Selection.WholeHome, passes = robot.state.settings.passes)) } }
             }
         }
     }

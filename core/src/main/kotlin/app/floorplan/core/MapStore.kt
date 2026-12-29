@@ -30,8 +30,13 @@ internal class MapStore {
     /** Null when the robot has no map at all. */
     fun use(mapId: String?) {
         if (id == mapId) return
+        // The path can arrive before the robot has said which map it is on.
+        if (id != null) trace.clear()
         id = mapId
-        rooms.clear(); boundaries.clear(); trace.clear(); pieces.fill(null); sums.fill(EMPTY); raster = null
+        rooms.clear(); boundaries.clear(); pieces.fill(null); sums.fill(EMPTY); raster = null; checked = false
+        // Pieces kept from last time. The robot's list of checksums then decides which are still right.
+        seed?.takeIf { it.first == mapId }?.second?.forEach { (i, bytes) -> put(i, bytes) }
+        seed = null
     }
 
     /** A whole map in one message, from the NEO 2.0 family. */
@@ -46,15 +51,25 @@ internal class MapStore {
     /** A part that overlaps what is already here replaces it. */
     fun follow(from: Int, points: List<Point>) { if (from < trace.size) trace.subList(from.coerceAtLeast(0), trace.size).clear(); trace += points }
     val steps get() = trace.size
+    fun path(): List<Point> = trace.toList()
+    /** Whether there is anything to draw. */
+    val drawable get() = id != null && (raster != null || rooms.isNotEmpty() || checked && pieces.any { it != null })
+    /** The robot has said which pieces are current. */
+    private var checked = false
+    var seed: Pair<String, Map<Int, ByteArray>>? = null
+    fun pieces(): Pair<String, Map<Int, ByteArray>>? = id?.let { map -> pieces.withIndex().mapNotNull { (i, b) -> b?.let { i to it } }.toMap().takeIf { checked && it.isNotEmpty() }?.let { map to it } }
 
     /** Records which pieces the robot has and returns the indexes that need fetching. */
-    fun outdated(remote: List<Long>): List<Int> = remote.take(64).withIndex().filter { (i, sum) ->
+    fun outdated(remote: List<Long>): List<Int> = remote.also { checked = true }.take(64).withIndex().filter { (i, sum) ->
         if (sum == EMPTY) { if (pieces[i] != null) { pieces[i] = null; sums[i] = EMPTY; stale = true }; false } else sums[i] != sum
     }.map { it.index }
 
     fun piece(index: Int, text: String) {
         if (index !in 0..63) return
-        val bytes = inflate(text)
+        put(index, inflate(text))
+    }
+
+    private fun put(index: Int, bytes: ByteArray) {
         pieces[index] = bytes
         sums[index] = CRC32().apply { update(bytes) }.value
         stale = true

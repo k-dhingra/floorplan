@@ -2,6 +2,9 @@ package app.floorplan.core
 
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.security.KeyFactory
@@ -37,7 +40,6 @@ internal fun wrongPassword(code: String) = code == "PASSWORD_ERROR" || code == "
 fun goodPassword(text: String) = text.length in 8..32 &&
     listOf<(Char) -> Boolean>({ it in 'A'..'Z' }, { it in 'a'..'z' }, { it in '0'..'9' }, { it in "@$!%*#?&()_-`.+,/\"" }).count(text::any) >= 3
 
-internal data class PortalLogin(val userId: String, val token: String, val renewAt: Long)
 internal data class Device(val did: String, val clazz: String, val resource: String, val name: String, val model: String, val photo: String? = null,
     /** The serial number printed on the robot. */
     val serial: String = "",
@@ -147,8 +149,10 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
 
     suspend fun devices(who: PortalLogin): List<Device> {
         val found = LinkedHashMap<String, Device>()
-        for ((path, todo) in listOf("users/user.do" to "GetDeviceList", "appsvr/app.do" to "GetGlobalDeviceList")) {
-            val r = post(path, obj("userid" to who.userId, "todo" to todo), who)
+        val replies = coroutineScope {
+            listOf("users/user.do" to "GetDeviceList", "appsvr/app.do" to "GetGlobalDeviceList").map { (path, todo) -> async { post(path, obj("userid" to who.userId, "todo" to todo), who) } }.awaitAll()
+        }
+        for (r in replies) {
             val list = r["devices"] as? JsonArray ?: throw PortalRefused(r.text("errno") ?: r.text("ret") ?: "no devices")
             list.filterIsInstance<JsonObject>().filter { it.text("company") == "eco-ng" }.forEach {
                 val did = it.text("did") ?: return@forEach

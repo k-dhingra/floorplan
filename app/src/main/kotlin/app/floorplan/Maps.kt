@@ -36,7 +36,7 @@ fun MapsScreen(robot: Robot, onClose: () -> Unit) {
     fun change(c: Change) = send(c) { service.change(robot.id, c) }
     BackHandler(onBack = onClose)
     val maps = robot.state.maps
-    val free = busy == null && !robot.isOut && robot.state.reach != Reach.Offline
+    val free = busy == null && robot.ready
     val multi = robot.state.settings.multiMap
     // Surface also stops touches reaching a page kept underneath.
     Surface(Modifier.fillMaxSize(), color = Ink.paper) { Column {

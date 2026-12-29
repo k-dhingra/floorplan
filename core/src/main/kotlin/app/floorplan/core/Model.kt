@@ -28,6 +28,8 @@ data class Robot(
     val asked: Boolean = false,
     /** Quick, standard and deep, where the model has them. */
     val depths: List<Depth> = emptyList(),
+    /** From before the app was opened. Null once the robot has said something itself. */
+    val lastSeen: LastSeen? = null,
 )
 
 /** Added only after a robot answers the matching read command successfully. */
@@ -194,7 +196,8 @@ data class CleanPlan(
     val workMode: WorkMode? = null,
     val suction: Suction? = null,
     val water: Water? = null,
-    val passes: Int = 1,
+    /** Null leaves the robot's own number of whole-home passes alone. */
+    val passes: Int? = 1,
     val edgeDeepClean: Boolean? = null,
     val depth: Depth? = null,
 )

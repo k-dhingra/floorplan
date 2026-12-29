@@ -49,7 +49,9 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
     }
     fun change(c: Change) = send(c::class) { service.change(robot.id, c) }
     fun act(a: Action) = send(a) { service.act(robot.id, a) }
-    val free = pending == null
+    // Nothing is sent on the strength of what was known last time.
+    val free = pending == null && (robot.state.reach == Reach.Online || robot.asked)
+    LaunchedEffect(robot.id) { service.onSettings(robot.id) }
 
     @Composable fun toggle(cap: Capability, title: String, on: Boolean?, make: (Boolean) -> Change) {
         if (robot.can(cap)) SwitchRow(title, on, enabled = free) { change(make(it)) }

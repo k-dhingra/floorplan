@@ -198,12 +198,12 @@ private fun MapMenu(robot: Robot, onTool: (Tool) -> Unit, onRelocate: () -> Unit
     DropdownMenu(open, { open = false }, containerColor = Ink.surface) {
         if (robot.can(Capability.EditBoundaries)) DropdownMenuItem({ Text("No-go and no-mop areas") }, { open = false; onTool(Tool.Boundaries) }, enabled = !robot.isOut && robot.map?.remembered == false)
         if (robot.can(Capability.Rooms) && robot.can(Capability.EditRooms)) DropdownMenuItem({ Text("Edit rooms") }, { open = false; onTool(Tool.Rooms) }, enabled = !robot.isOut && robot.map?.remembered == false)
-        if (robot.can(Capability.GoToPoint)) DropdownMenuItem({ Text("Send to a spot") }, { open = false; onTool(Tool.GoTo) }, enabled = !robot.isOut)
+        if (robot.can(Capability.GoToPoint)) DropdownMenuItem({ Text("Send to a spot") }, { open = false; onTool(Tool.GoTo) }, enabled = robot.ready)
         if (robot.hasMaps()) DropdownMenuItem({ Text(if (robot.can(Capability.QuickMap)) "Maps and quick map" else "Maps") }, { open = false; onTool(Tool.Maps) })
         DropdownMenuItem({ Text("Rotate map") }, { open = false; app.savedCleans.turn(robot.id) })
-        if (robot.can(Capability.Relocate)) DropdownMenuItem({ Text("Find position on map") }, { open = false; onRelocate() }, enabled = !robot.isOut)
+        if (robot.can(Capability.Relocate)) DropdownMenuItem({ Text("Find position on map") }, { open = false; onRelocate() }, enabled = robot.ready)
         if (robot.can(Capability.SwitchMap)) robot.state.maps.filter { !it.active }.forEach { map ->
-            DropdownMenuItem({ Text("Switch to ${map.name}") }, { open = false; scope.launch { app.service.change(robot.id, Change.UseMap(map.id)) } }, enabled = !robot.isOut)
+            DropdownMenuItem({ Text("Switch to ${map.name}") }, { open = false; scope.launch { app.service.change(robot.id, Change.UseMap(map.id)) } }, enabled = robot.ready)
         }
     }
 }
@@ -264,13 +264,13 @@ private fun Prepare(robot: Robot, setup: Setup, busy: Boolean, word: Word?, onWo
             if (!auto && robot.can(Capability.Suction) && robot.suctions.size > 1 && mode != WorkMode.Mop && suction != null) Term("${suction.label().lowercase()} suction", "Suction") { onWord(Word.Suction) }
             if (!auto && robot.can(Capability.Water) && robot.waters.size > 1 && mode != WorkMode.Vacuum && water != null) Term("${water.label().lowercase()} water", "Water") { onWord(Word.Water) }
             if (setup.canRepeat(robot)) Term(if (setup.passes == 1) "once" else "twice", "Passes") { setup.passes = 3 - setup.passes }
-            if (robot.can(Capability.EdgeDeepClean) && what != What.Scenario) {
+            if (robot.can(Capability.EdgeDeepClean) && what != What.Scenario && (setup.edges ?: now.edgeDeepClean) != null) {
                 val on = setup.edges ?: now.edgeDeepClean ?: false
                 Term(if (on) "with edges" else "no edges", "edge deep clean", on) { setup.edges = !on }
             }
         }
         val label = when (what) { What.Home -> "Clean whole home"; What.Housekeeper, What.Scenario -> "Start $target"; else -> "Clean $target" }
-        MainButton(label, Modifier.fillMaxWidth(), robot.state.reach != Reach.Offline && !robot.isSilent, busy, onStart)
+        MainButton(label, Modifier.fillMaxWidth(), robot.state.reach == Reach.Online && robot.state.activity != null, busy, onStart)
     }
 }
 
@@ -319,7 +319,7 @@ private fun Target(robot: Robot, setup: Setup, modifier: Modifier, onDone: () ->
     }
     if (naming) NameDialog("Save this clean", "", { naming = false }) { name ->
         val p = setup.plan(robot)
-        saved.put(robot.id, SavedClean(name, if (setup.current(robot) == What.Rooms) setup.rooms else emptyList(), p.suction ?: now.suction, p.water ?: now.water, p.workMode ?: now.workMode, p.passes, p.edgeDeepClean, robot.map?.id, (p.depth ?: now.depth).takeIf { robot.depths.size > 1 }, if (setup.current(robot) == What.Zones) setup.zones else emptyList()))
+        saved.put(robot.id, SavedClean(name, if (setup.current(robot) == What.Rooms) setup.rooms else emptyList(), p.suction ?: now.suction, p.water ?: now.water, p.workMode ?: now.workMode, p.passes ?: 1, p.edgeDeepClean, robot.map?.id, (p.depth ?: now.depth).takeIf { robot.depths.size > 1 }, if (setup.current(robot) == What.Zones) setup.zones else emptyList()))
         naming = false; onDone()
     }
 }

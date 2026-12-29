@@ -13,6 +13,7 @@ import android.util.Base64
 import androidx.core.content.edit
 import app.floorplan.core.CredentialStore
 import app.floorplan.core.Endpoints
+import app.floorplan.core.PortalLogin
 import app.floorplan.core.SavedLogin
 import app.floorplan.core.forCountry
 import java.security.KeyStore
@@ -92,14 +93,16 @@ internal class KeystoreCredentials(private val prefs: SharedPreferences, private
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, 12))
             val json = JSONObject(String(cipher.doFinal(bytes, 12, bytes.size - 12)))
-            SavedLogin(json.getString("email"), json.getString("country"), json.getString("uid"), json.getString("token"))
+            SavedLogin(json.getString("email"), json.getString("country"), json.getString("uid"), json.getString("token"),
+                json.optJSONObject("portal")?.let { PortalLogin(it.getString("user"), it.getString("token"), it.getLong("renewAt")) })
         }.getOrNull()
     }
 
     override suspend fun save(login: SavedLogin?) = withContext(Dispatchers.IO) {
         if (login == null) { prefs.edit(commit = true) { remove(id) }; return@withContext }
         val json = JSONObject().put("email", login.email).put("country", login.country)
-            .put("uid", login.uid).put("token", login.accessToken).toString()
+            .put("uid", login.uid).put("token", login.accessToken)
+            .apply { login.portal?.let { put("portal", JSONObject().put("user", it.userId).put("token", it.token).put("renewAt", it.renewAt)) } }.toString()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val sealed = cipher.iv + cipher.doFinal(json.toByteArray())
         prefs.edit(commit = true) { putString(id, Base64.encodeToString(sealed, Base64.NO_WRAP)) }

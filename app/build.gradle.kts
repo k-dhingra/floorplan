@@ -15,8 +15,8 @@ android {
         applicationId = "app.floorplan"
         minSdk = 28
         targetSdk = 37
-        versionCode = 18
-        versionName = "0.12.2"
+        versionCode = 19
+        versionName = "0.13.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }
@@ -29,12 +29,23 @@ android {
             buildConfigField("String", "FAKE_HOST", "\"$fakeHost\"")
         }
         release {
+            isMinifyEnabled = true; isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             buildConfigField("boolean", "FAKE_CLOUD", "false")
             buildConfigField("String", "FAKE_HOST", "\"\"")
             // Personal sideload only: updates must be built on the same PC to install over the top.
             signingConfig = signingConfigs.getByName("debug")
         }
+        // The release build pointed at fakecloud/, so what is tested has been through the same shrinking.
+        create("trial") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "FAKE_CLOUD", "true")
+            buildConfigField("String", "FAKE_HOST", "\"$fakeHost\"")
+        }
     }
+    sourceSets.getByName("trial").res.directories.add("src/debug/res")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

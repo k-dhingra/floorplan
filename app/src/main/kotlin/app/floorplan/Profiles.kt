@@ -6,6 +6,7 @@ import app.floorplan.core.CleanLog
 import app.floorplan.core.EcovacsService
 import app.floorplan.core.Endpoints
 import app.floorplan.core.Robot
+import app.floorplan.core.RobotMemory
 import app.floorplan.core.RobotService
 import app.floorplan.core.Session
 import java.io.File
@@ -45,6 +46,7 @@ class Profiles(context: Context, private val endpoints: (String) -> Endpoints, p
     /** Shared by every profile, as two of them can hold the same robot. */
     private val cleans = CleanLog(File(context.filesDir, "cleans"))
     private val lastMaps = CleanLog(File(context.filesDir, "maps"))
+    private val memory = RobotMemory(File(context.filesDir, "robots"))
     @Volatile private var online = true
     val now: MutableStateFlow<Now>
 
@@ -101,7 +103,7 @@ class Profiles(context: Context, private val endpoints: (String) -> Endpoints, p
 
     private fun serve(id: String): RobotService {
         val store = KeystoreCredentials(prefs, id) { prefs.all.keys.filter { it.startsWith(FIRST) && it != id } }
-        return EcovacsService(store, endpoints, scope, cleans = cleans, lastMaps = lastMaps)
+        return EcovacsService(store, endpoints, scope, cleans = cleans, lastMaps = lastMaps, memory = memory)
     }
 
     /** Lists a profile once it has signed in, and drops it once it has signed out. */

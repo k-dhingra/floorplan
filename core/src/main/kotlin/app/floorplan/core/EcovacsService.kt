@@ -38,6 +38,8 @@ private val probes = listOf(
 )
 
 private const val LAST = "last"
+/** Points of the path in one answer. */
+private const val PAGE = 200
 
 class EcovacsService(
     private val store: CredentialStore,
@@ -47,6 +49,7 @@ class EcovacsService(
     private val cleans: CleanLog? = null,
     /** The last good map of each robot, so a lost answer or a restart never leaves a blank screen. */
     private val lastMaps: CleanLog? = null,
+    private val memory: RobotMemory? = null,
 ) : RobotService {
     /** Everything mutable below is touched only on this dispatcher. */
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[kotlinx.coroutines.Job]) + Dispatchers.Default.limitedParallelism(1))
@@ -104,6 +107,23 @@ class EcovacsService(
         /** The robot itself says it has no map. */
         var noMap = false
         var keeping: kotlinx.coroutines.Job? = null
+        /** At most this many questions at once, so a robot isn't flooded. */
+        val gate = Semaphore(3)
+        /** A long path never takes every turn, or the map would wait for all of it. */
+        val pathGate = Semaphore(2)
+        /** Pieces of the map asked for and not yet here. */
+        var pending = 0
+        /** The robot's own map arrived whole. Until then the kept one stays on screen. */
+        var fresh = false
+        /** The path of the clean under way came from the robot. Until then the kept one stays on screen. */
+        var pathRead = false
+        var pathing: kotlinx.coroutines.Job? = null
+        var keptAt = 0L
+        /** When everything was last asked. */
+        var fullAt = 0L
+        /** Capabilities known from last time and not proven again yet. */
+        val recalled = mutableSetOf<Capability>()
+        var lastSeen: LastSeen? = null
     }
 
     // ---- account ----
@@ -111,6 +131,7 @@ class EcovacsService(
     override suspend fun start(): Unit = on {
         val login = store.load()
         if (login == null) { session.value = Session.SignedOut; return@on }
+        recall(login.uid)
         adopt(login, Cloud(endpoints(login.country), store.deviceId(), login.country, clock, http))
     }
 
@@ -159,11 +180,13 @@ class EcovacsService(
         }
     }
 
-    private suspend fun hangUp() { loop?.cancelAndJoin(); loop = null; renewing?.cancel(); renewing = null; dropLive() }
+    private suspend fun hangUp() { loop?.cancelAndJoin(); loop = null; renewing?.cancelAndJoin(); renewing = null; dropLive() }
 
     override suspend fun signOut(): Unit = on {
         hangUp()
-        units.values.forEach { it.reading?.cancel(); it.confirming?.cancel() }
+        units.values.forEach { it.reading?.cancel(); it.confirming?.cancel(); it.pathing?.cancel(); it.keeping?.cancel() }
+        remembering?.cancelAndJoin()
+        saved?.let { withContext(Dispatchers.IO) { memory?.forget(it.uid) } }
         units.clear(); saved = null; cloud = null; portal = null; pending = null; reset = null
         store.save(null)
         robots.value = emptyList(); link.value = Link.Idle; session.value = Session.SignedOut
@@ -189,7 +212,7 @@ class EcovacsService(
     }
 
     private fun adopt(login: SavedLogin, target: Cloud) {
-        saved = login; cloud = target; portal = null
+        saved = login; cloud = target; portal = login.portal
         session.value = Session.SignedIn(login.email, login.country)
         link.value = Link.Connecting
         loop?.cancel()
@@ -214,28 +237,35 @@ class EcovacsService(
         var failures = 0
         var liveFailures = 0
         var liveRetryAt = 0L
-        var listed = false
+        var listedAt = 0L
+        var refused = false
+        var used: PortalLogin? = null
         myId = store.deviceId()
         while (currentCoroutineContext().isActive) {
             if (!online) { link.value = Link.NoNetwork; wake.receive(); continue }
             try {
                 val renewed = portal == null || clock() >= portal!!.renewAt
-                val who = token()
+                val who = token(); used = who
                 if (renewed) dropLive() // MQTT authenticates with the portal token.
-                if (!listed || opened) { list(who); listed = true }
-                var ask = opened; opened = false
+                val ask = opened || listedAt == 0L; opened = false
+                // Robots known from last time are asked at once, while Ecovacs looks up the list.
+                if (ask) units.values.forEach(::catchUp)
+                if (listedAt == 0L || ask && clock() - listedAt > 60_000) { list(who); listedAt = clock() }
+                units.values.filter { it.fullAt == 0L && it.reading == null }.forEach(::catchUp)
+                refused = false; link.value = Link.Live
                 if (live?.connected != true && (clock() >= liveRetryAt || ask)) {
                     dropLive()
                     try {
                         live = LiveUpdates.open(endpoints(saved!!.country), who, store.deviceId(), units.values.map { it.device },
                             onMessage = { topic, body -> scope.launch { received(topic, body) } }, onLost = { wake.trySend(Unit) })
-                        liveFailures = 0; ask = true
+                        liveFailures = 0
+                        // Whatever changed before the connection was up went unheard.
+                        units.values.forEach { u -> scope.launch { u.reading?.takeIf { it.isActive }?.let { it.join(); if (!u.numbered) stateReads.take(3).forEach { r -> u.gate.withPermit { ask(u, r) } } } ?: catchUp(u) } }
                     } catch (e: CancellationException) { throw e
                     } catch (_: Exception) { liveRetryAt = clock() + backoff(++liveFailures) }
                 }
-                if (ask) units.values.forEach(::readAll)
-                else if (live?.connected != true) units.values.forEach { u -> if (u.numbered) { readStatus(u); if (u.isOut) readNumberedMap(u) } else { stateReads.forEach { ask(u, it) }; if (u.isOut) ask(u, position) } }
-                else units.values.filter { it.state.reach == Reach.Offline }.forEach { if (it.numbered) readStatus(it) else ask(it, stateReads[0]) }
+                if (!ask && live?.connected != true) units.values.forEach { u -> if (u.numbered) { readStatus(u); if (u.isOut) readNumberedMap(u) } else { stateReads.forEach { ask(u, it) }; if (u.isOut) ask(u, position) } }
+                else if (!ask) units.values.filter { it.state.reach == Reach.Offline }.forEach { if (it.numbered) readStatus(it) else ask(it, stateReads[0]) }
                 if (!ask) units.values.filter { it.updating && it.state.reach != Reach.Offline }.forEach { u -> ask(u, probes.first { it.name == "getOta" }) }
                 // A map that didn't arrive is asked for again without anyone having to do anything.
                 units.values.filter { it.asked && it.state.mapUnread != null && it.state.reach == Reach.Online && it.reading?.isActive != true }
@@ -250,8 +280,13 @@ class EcovacsService(
                 saved?.let { session.value = Session.Expired(it.email, it.country) }
                 return
             } catch (e: Exception) {
-                if (e is PortalRefused) portal = null
                 dropLive()
+                if (e is PortalRefused) {
+                    // A robot's question may have found out first and brought a new one already.
+                    if (portal === used) portal = null
+                    // A saved login can be ended early. Getting another needs no waiting, once.
+                    if (!refused) { refused = true; opened = true; continue }
+                }
                 val wait = backoff(++failures)
                 link.value = if (online) Link.Retrying(failures, clock() + wait) else Link.NoNetwork
                 withTimeoutOrNull(wait) { wake.receive() }
@@ -269,18 +304,52 @@ class EcovacsService(
     private suspend fun token(stale: PortalLogin? = null): PortalLogin {
         portal?.takeIf { it !== stale && clock() < it.renewAt }?.let { return it }
         val login = saved ?: throw LoginRefused("", "Signed out")
-        val running = renewing?.takeIf { it.isActive } ?: scope.async(SupervisorJob()) { cloud!!.portal(login.uid, login.accessToken) }.also { renewing = it }
-        return running.await().also { portal = it }
+        val running = renewing?.takeIf { it.isActive } ?: scope.async(SupervisorJob()) {
+            cloud!!.portal(login.uid, login.accessToken).also { new ->
+                portal = new; saved = login.copy(portal = new)
+                try { store.save(saved) } catch (e: CancellationException) { throw e } catch (_: Exception) { } // Then it is only asked for again next time.
+            }
+        }.also { renewing = it }
+        return running.await()
     }
 
     private suspend fun list(who: PortalLogin) {
         val devices = cloud!!.devices(who)
         units.keys.retainAll(devices.map { it.did }.toSet())
-        devices.forEach { d -> units[d.did]?.let { it.device = d } ?: run {
-            val kept = withContext(Dispatchers.IO) { lastMaps?.map(d.did, LAST) }
-            units[d.did] = RobotUnit(d).also { it.kept = kept }
-        } }
-        publish()
+        devices.forEach { d -> units[d.did]?.let { u ->
+            val moved = u.device.resource != d.resource || u.device.clazz != d.clazz
+            u.device = d
+            // What was just asked went to an address the robot no longer has.
+            if (moved) { u.reading?.cancelAndJoin(); u.reading = null; u.fullAt = 0 }
+        } ?: run { units[d.did] = RobotUnit(d).also { it.kept = keptMap(d.did) } } }
+        publish(); remember()
+    }
+
+    private suspend fun keptMap(did: String) = withContext(Dispatchers.IO) { lastMaps?.map(did, LAST) }
+
+    /** Puts the robots on screen as they were, before anything is sent. */
+    private suspend fun recall(uid: String) {
+        val known = withContext(Dispatchers.IO) { memory?.load(uid) }.orEmpty()
+        known.forEach { k ->
+            units[k.device.did] = RobotUnit(k.device).also { u ->
+                u.has += k.has; u.recalled += u.has; u.numbered = k.numbered; u.v2 = k.v2; u.newSchedules = k.newSchedules; u.lastSeen = k.last
+                u.map.seed = withContext(Dispatchers.IO) { memory?.pieces(k.device.did) }
+                u.kept = keptMap(k.device.did)
+            }
+        }
+        if (known.isNotEmpty()) publish()
+    }
+
+    private var remembering: kotlinx.coroutines.Job? = null
+    /** A moment later, as changes come in bursts. */
+    private fun remember() {
+        val uid = saved?.uid ?: return
+        if (memory == null || remembering?.isActive == true) return
+        remembering = scope.launch {
+            delay(1_000)
+            val all = units.values.map { u -> RobotMemory.Kept(u.device, u.has.toSet(), u.numbered, u.v2, u.newSchedules, activity(u)?.let { LastSeen(it, u.state.battery, u.state.lastHeardAt ?: 0) } ?: u.lastSeen) }
+            withContext(Dispatchers.IO) { runCatching { memory.save(uid, all) } }
+        }
     }
 
     // ---- adding and removing robots ----
@@ -340,7 +409,7 @@ class EcovacsService(
 
     override suspend fun rename(robot: RobotId, name: String): Outcome = account(robot) { who, device -> cloud!!.rename(who, device, name) }
 
-    override suspend fun remove(robot: RobotId): Outcome = account(robot) { who, device -> cloud!!.remove(who, device); cleans?.forget(device.did); lastMaps?.forget(device.did) }
+    override suspend fun remove(robot: RobotId): Outcome = account(robot) { who, device -> cloud!!.remove(who, device); cleans?.forget(device.did); lastMaps?.forget(device.did); memory?.forgetPieces(device.did) }
 
     private suspend fun account(id: RobotId, work: suspend (PortalLogin, Device) -> Unit): Outcome = with(id) { u ->
         try { val who = token(); work(who, u.device); list(who); Outcome.Done }
@@ -356,31 +425,72 @@ class EcovacsService(
     private val RobotUnit.updating get() = state.update?.stage.let { it == Update.Stage.Downloading || it == Update.Stage.Installing }
     private val RobotUnit.isMapping get() = kind == QUICK_MAP && (cleaning == Activity.Cleaning || cleaning == Activity.Paused)
 
+    /** Everything after a long time, otherwise only what changes by itself. */
+    private fun catchUp(u: RobotUnit) = if (u.fullAt > 0 && clock() - u.fullAt < 600_000 && u.state.reach == Reach.Online) glance(u) else readAll(u)
+
+    override fun onSettings(robot: RobotId) { scope.launch { units[robot.did]?.let { if (clock() - it.fullAt > 60_000) readAll(it) } } }
+
+    private suspend fun askAll(u: RobotUnit, reads: List<Read>): List<Outcome> = coroutineScope { reads.map { async { u.gate.withPermit { ask(u, it) } } }.awaitAll() }
+    private fun List<Outcome>.offline() = any { it is Outcome.Failed && it.reason == Outcome.Reason.RobotOffline }
+
+    private fun glance(u: RobotUnit) {
+        if (u.reading?.isActive == true) return
+        u.reading = scope.launch {
+            if (u.numbered) { readStatus(u); if (u.isOut || !u.fresh) readNumberedMap(u); return@launch }
+            if (askAll(u, stateReads).offline()) return@launch
+            val before = u.map.id
+            if (ask(u, Read("getCachedMapInfo", null)) is Outcome.Failed || u.noMap) return@launch
+            if (u.map.id != before || !u.fresh) { readMap(u); return@launch }
+            send(u, "getMajorMap", null); ask(u, position)
+            if (u.isOut) readPath(u)
+        }
+    }
+
     private fun readAll(u: RobotUnit) {
         if (u.reading?.isActive == true) return
         u.reading = scope.launch {
-            val gate = Semaphore(3)
+            if (u.numbered) { readNumbered(u); return@launch }
             // State first: it decides whether the robot is worth asking anything else.
-            if (u.numbered) { readStatus(u); readNumberedMap(u); u.asked = true; publish(); return@launch }
-            if (ask(u, stateReads[0]).let { it is Outcome.Failed && it.reason == Outcome.Reason.RobotOffline }) { u.asked = true; publish(); return@launch }
-            (stateReads.drop(1) + probes.filter { it !in u.absent && (it.proves.isEmpty() || it.proves.any { c -> c !in u.missing }) }).map { launch { gate.withPermit { ask(u, it) } } }.joinAll()
-            if (u.cleaning == null && u.has.isEmpty() && u.state.reach == Reach.Online && readStatus(u) is Outcome.Done) {
-                // It acknowledges the usual questions but answers none: a NEO 2.0 relative this app hasn't met.
-                u.numbered = true; readNumberedMap(u); u.asked = true; publish(); return@launch
+            if (askAll(u, stateReads.take(3)).offline()) { u.asked = true; publish(); return@launch }
+            // One that doesn't say what it is doing may speak another language, so it isn't asked for a map yet.
+            val known = u.cleaning != null
+            if (known) always(u)
+            coroutineScope {
+                launch { askAll(u, stateReads.drop(3)) }
+                // The map and what has been cleaned are what people are waiting for. Settings can come after.
+                if (known) { val map = launch { readMap(u) }; withTimeoutOrNull(10_000) { map.join(); u.pathing?.join() } }
+                askAll(u, probes.filter { it !in u.absent && (it.proves.isEmpty() || it.proves.any { c -> c !in u.missing }) })
             }
-            if (u.device.clazz == T20) u.has += setOf(Capability.Housekeeper, Capability.GoToPoint)
-            // Known for the family, not for each model, so tryKind checks that they start.
-            if (u.device.clazz in n20s) u.has += setOf(Capability.Housekeeper, Capability.QuickMap) - u.refused
-            if (u.device.clazz == T20) u.has += setOf(Capability.QuickMap) - u.refused
+            if (u.cleaning == null && (u.has - u.recalled).isEmpty() && u.state.reach == Reach.Online && readStatus(u) is Outcome.Done) {
+                // It acknowledges the usual questions but answers none: a NEO 2.0 relative this app hasn't met.
+                u.numbered = true; readNumbered(u); return@launch
+            }
+            always(u)
             // The official app joins several zones for the T9 and later. Its code for the 920's generation takes one.
             if (u.v2 || u.device.clazz == T20) u.has += Capability.SeveralZones
             // A station that only empties the bin also reports a state, so washing and drying need their own proof.
             if (Capability.WashInterval in u.has || Capability.DryingDuration in u.has) u.has += setOf(Capability.WashMop, Capability.DryMop)
-            u.has += setOf(Capability.Locate, Capability.History, Capability.Relocate, Capability.RoomPasses, Capability.EditRooms, Capability.SwitchMap)
-            readMap(u)
-            u.asked = true
-            publish()
+            if (!known) readMap(u)
+            done(u)
         }
+    }
+
+    private fun done(u: RobotUnit) { u.asked = true; if (u.state.reach == Reach.Online) u.fullAt = clock(); publish(); remember() }
+
+    private suspend fun readNumbered(u: RobotUnit) = coroutineScope {
+        val status = launch { readStatus(u) }
+        untilMapped(u) { readNumberedMapOnce(u, status) }
+        status.join()
+        done(u)
+    }
+
+    /** What needs no question. */
+    private fun always(u: RobotUnit) {
+        if (u.device.clazz == T20) u.has += setOf(Capability.Housekeeper, Capability.GoToPoint)
+        // Known for the family, not for each model, so tryKind checks that they start.
+        if (u.device.clazz in n20s) u.has += setOf(Capability.Housekeeper, Capability.QuickMap) - u.refused
+        if (u.device.clazz == T20) u.has += setOf(Capability.QuickMap) - u.refused
+        u.has += setOf(Capability.Locate, Capability.History, Capability.Relocate, Capability.RoomPasses, Capability.EditRooms, Capability.SwitchMap)
     }
 
     private suspend fun ask(u: RobotUnit, read: Read): Outcome {
@@ -390,8 +500,11 @@ class EcovacsService(
             return send(u, "getCleanInfo_V2", null).also { if (it is Outcome.Done) u.v2 = true }
         }
         val result = if (read.name == "getSched") askSchedules(u) else send(u, if (read.name == "getCleanInfo") "getCleanInfo_V2" else read.name, read.args)
-        if (result is Outcome.Done) { if (u.has.addAll(read.proves)) publish() }
-        else if (result is Outcome.Failed && result.reason == Outcome.Reason.Unsupported) u.absent += read
+        if (result is Outcome.Done) { u.recalled -= read.proves.toSet(); if (u.has.addAll(read.proves)) publish() }
+        else if (result is Outcome.Failed && result.reason == Outcome.Reason.Unsupported) {
+            u.absent += read
+            if (u.has.removeAll(read.proves.filter { it in u.recalled }.toSet())) publish()
+        }
         return result
     }
 
@@ -415,7 +528,7 @@ class EcovacsService(
             if (!online || u.state.reach == Reach.Offline) break
         }
         u.state = u.state.copy(mapUnread = why)
-        if (why == null && !u.noMap) keepMap(u)
+        if (why == null) { u.fresh = true; if (!u.noMap) keepMap(u) }
         publish()
     }
 
@@ -425,9 +538,15 @@ class EcovacsService(
         u.keeping?.cancel()
         u.keeping = scope.launch {
             delay(4_000)
-            val map = u.map.snapshot()?.takeIf { it.raster != null && !u.isMapping }?.copy(trace = emptyList()) ?: return@launch
-            u.kept = map
-            withContext(Dispatchers.IO) { runCatching { lastMaps.save(u.device.did, CleaningRecord(LAST, clock(), 0, 0, null, null), map) } }
+            // A map still arriving must never replace a whole one. Until it is whole only the path is brought up to date.
+            if (!u.fresh && u.kept == null) return@launch
+            val map = u.shown()?.takeIf { it.raster != null && !u.isMapping }?.let { it.copy(trace = if (u.isOut) it.trace else emptyList(), remembered = false) } ?: return@launch
+            u.kept = map; u.keptAt = clock()
+            val pieces = u.map.pieces()
+            withContext(Dispatchers.IO) {
+                runCatching { lastMaps.save(u.device.did, CleaningRecord(LAST, clock(), 0, 0, null, null), map) }
+                pieces?.let { (id, all) -> runCatching { memory?.savePieces(u.device.did, id, all) } }
+            }
         }
     }
 
@@ -437,11 +556,16 @@ class EcovacsService(
         ask(u, Read("getCachedMapInfo", null)).let { if (it is Outcome.Failed) return "map list: ${why(it)}" }
         if (u.noMap) return null
         val id = u.map.id ?: return "map list: none marked in use"
-        val outline = send(u, "getMajorMap", null)
-        val rooms = listOf("ar", "vw", "mw").map { send(u, "getMapSet", obj("mid" to id, "type" to it)) }.first()
-        ask(u, position)
-        if (u.isOut) send(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to 0))
-        if (withTimeoutOrNull(5_000) { while (u.map.snapshot() == null) delay(100); true } == true) return null
+        val (outline, rooms) = coroutineScope {
+            val outline = async { u.gate.withPermit { send(u, "getMajorMap", null) } }
+            val sets = listOf("ar", "vw", "mw").map { async { u.gate.withPermit { send(u, "getMapSet", obj("mid" to id, "type" to it)) } } }
+            launch { u.gate.withPermit { ask(u, position) } }
+            if (u.isOut) followPath(u)
+            outline.await() to sets.awaitAll().first()
+        }
+        // Shown in one go once every piece is here. A piece that is never answered must not hold it up for good.
+        withTimeoutOrNull(20_000) { while (u.pending > 0) delay(50) }
+        if (withTimeoutOrNull(3_000) { while (!u.map.drawable) delay(100); true } == true) return null
         return "map $id: " + listOf("outline" to outline, "rooms" to rooms).joinToString { (what, o) -> "$what ${if (o is Outcome.Failed) why(o) else "empty"}" }
     }
 
@@ -537,7 +661,7 @@ class EcovacsService(
                 val id = d.text("mid") ?: return
                 if (id != u.map.id) return
                 val sums = d.text("value").orEmpty().split(',').mapNotNull { it.trim().toLongOrNull() }
-                u.map.outdated(sums).forEach { i -> scope.launch { mapGate.withPermit { send(u, "getMinorMap", obj("mid" to id, "type" to "ol", "pieceIndex" to i)) } } }
+                u.map.outdated(sums).forEach { i -> piece(u, "getMinorMap", obj("mid" to id, "type" to "ol", "pieceIndex" to i)) }
             }
             "MinorMap" -> if (d.text("type") in listOf(null, "ol")) u.map.piece(d.num("pieceIndex") ?: return, d.text("pieceValue") ?: return)
             "MapSet" -> {
@@ -547,7 +671,7 @@ class EcovacsService(
                 if (type == "ar") u.roomSet = d.text("msid") ?: "0"
                 val ids = (d["subsets"] as? JsonArray).orEmpty().mapNotNull { it.num("mssid") }
                 when (type) { "ar" -> u.map.rooms(ids.toSet()); "vw" -> u.map.boundaries(BoundaryKind.NoGo, ids.toSet()); "mw" -> u.map.boundaries(BoundaryKind.NoMop, ids.toSet()) }
-                ids.forEach { sub -> scope.launch { mapGate.withPermit { send(u, "getMapSubSet", obj("mid" to id, "msid" to (d.text("msid") ?: "0"), "type" to type, "mssid" to sub.toString())) } } }
+                ids.forEach { sub -> piece(u, "getMapSubSet", obj("mid" to id, "msid" to (d.text("msid") ?: "0"), "type" to type, "mssid" to sub.toString())) }
             }
             "MapSubSet" -> {
                 val sub = d.num("mssid") ?: return
@@ -571,7 +695,10 @@ class EcovacsService(
             }
         }
     }
-    private val mapGate = Semaphore(3)
+    private fun piece(u: RobotUnit, name: String, args: JsonObject) {
+        u.pending++
+        scope.launch { try { u.gate.withPermit { send(u, name, args) } } finally { u.pending-- } }
+    }
 
     private fun apply(u: RobotUnit, name: String, data: JsonElement) {
         val topic = name.replaceFirst(Regex("^(get|on|off|report)"), "").removeSuffix("_V2")
@@ -605,7 +732,11 @@ class EcovacsService(
                 }
                 if (!u.isOut || u.cleaning == Activity.Returning) u.kind = null
                 (d["cleanState"] as? JsonObject)?.let { c -> u.kind = c.text("type") ?: (c["content"] as? JsonObject)?.let { (it["subContent"] as? JsonObject).text("type") ?: it.text("type") } }
-                if (u.isOut && !was) { u.map.clearTrace(); scope.launch { ask(u, position); send(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to 0)) } }
+                if (u.isOut && !was) {
+                    // A clean seen starting has a new path. One already under way may be the one kept from last time.
+                    if (before != null) { u.map.clearTrace(); u.kept = u.kept?.copy(trace = emptyList()) }
+                    u.pathRead = false; followPath(u); scope.launch { ask(u, position) }
+                }
                 if (mapped && !u.isMapping) scope.launch { readMap(u); publish() }
                 follow(u, before, mapped)
                 if (!u.isOut && was) scope.launch { stateReads.drop(2).forEach { ask(u, it) }; ask(u, probes.first { it.name == "getTotalStats" }) }
@@ -647,7 +778,7 @@ class EcovacsService(
             "NetInfo" -> u.state = s.copy(network = Network(d.text("ip"), d.text("ssid"), d.num("rssi")))
             "Pos" -> {
                 pose(d["chargePos"])?.let { u.map.dock = it }
-                pose(d["deebotPos"])?.let { u.map.robot = it; if (u.isOut) u.map.step(it) }
+                pose(d["deebotPos"])?.let { u.map.robot = it; if (u.isOut) { u.map.step(it); if (clock() - u.keptAt > 60_000 && u.keeping?.isActive != true) keepMap(u) } }
             }
             "CachedMapInfo" -> {
                 val listed = (d["info"] as? JsonArray ?: return).filter { (it.text("mid") ?: "0") != "0" }
@@ -726,21 +857,31 @@ class EcovacsService(
         })
     }
 
-    private fun RobotUnit.shown() = map.snapshot() ?: kept?.takeIf { !noMap && (map.id == null || map.id == it.id) }?.copy(remembered = true)
+    /** The kept map until the robot's own is whole, so the screen never goes back to a half-drawn one. */
+    private fun RobotUnit.shown(): FloorMap? {
+        val old = kept?.takeIf { !noMap && (map.id == null || map.id == it.id) }
+        val path = if (old != null && !pathRead && old.trace.size > map.steps) old.trace else null
+        val now = if (fresh || old == null) map.snapshot() else null
+        if (now != null) return if (path != null) now.copy(trace = path) else now
+        return old?.copy(dock = map.dock ?: old.dock, robot = map.robot, trace = path ?: map.path(), remembered = true)
+    }
+
+    private fun activity(u: RobotUnit) = u.state.let { s -> when {
+        u.isOut -> u.cleaning
+        u.station != null -> u.station
+        s.charging == true -> if (s.battery == 100) Activity.Docked else Activity.Charging
+        s.fault != null -> Activity.Error
+        else -> u.cleaning
+    } }
 
     private fun publish() {
         robots.value = units.values.map { u ->
             val s = u.state
-            val activity = when {
-                u.isOut -> u.cleaning
-                u.station != null -> u.station
-                s.charging == true -> if (s.battery == 100) Activity.Docked else Activity.Charging
-                s.fault != null -> Activity.Error
-                else -> u.cleaning
-            }
+            val activity = activity(u)
             Robot(RobotId(u.device.did), u.device.name, u.device.model, u.device.clazz, u.has.toSet(), s.copy(activity = activity, maps = u.map.maps, mapping = u.isMapping), u.shown(), u.device.photo, u.model.suctions, u.model.waters, u.model.modes, u.asked,
                 // Only the T20 family is known to have the quick one.
-                if (Capability.CleanDepth !in u.has) emptyList() else Depth.entries.filter { it != Depth.Quick || u.device.clazz == T20 || s.settings.depth == Depth.Quick })
+                if (Capability.CleanDepth !in u.has) emptyList() else Depth.entries.filter { it != Depth.Quick || u.device.clazz == T20 || s.settings.depth == Depth.Quick },
+                u.lastSeen.takeIf { activity == null })
         }
     }
 
@@ -753,12 +894,14 @@ class EcovacsService(
         val have = u.state.settings
         if (plan.selection is Selection.Zones && plan.selection.zones.size > 1 && Capability.SeveralZones !in u.has) return@with unsupported
         val zones = (plan.selection as? Selection.Zones)?.zones
+        // Settings are read after the map, so the number of passes may not be known yet.
+        if (plan.selection == Selection.WholeHome && plan.passes != null && Capability.CleanCount in u.has && u.state.settings.passes == null) ask(u, probes.first { it.name == "getCleanCount" })
         val steps = listOfNotNull(
             plan.workMode?.takeIf { it != have.workMode }?.let(Change::SetWorkMode),
             plan.depth?.takeIf { it != have.depth }?.let(Change::SetDepth),
             plan.suction?.takeIf { it != have.suction }?.let(Change::SetSuction),
             plan.water?.takeIf { it != have.water }?.let(Change::SetWater),
-            plan.passes.takeIf { plan.selection == Selection.WholeHome && Capability.CleanCount in u.has && it != have.passes }?.let(Change::SetPasses),
+            plan.passes?.takeIf { plan.selection == Selection.WholeHome && Capability.CleanCount in u.has && it != u.state.settings.passes }?.let(Change::SetPasses),
             // Always sent when asked for: a stale "already on" here is exactly what must not happen.
             plan.edgeDeepClean?.let(Change::SetEdgeDeepClean),
         )
@@ -766,14 +909,14 @@ class EcovacsService(
         val result = when (val what = plan.selection) {
             Selection.WholeHome -> if (u.v2) send(u, "clean_V2", v2("start", "auto")) else send(u, "clean", obj("act" to "start", "type" to "auto"))
             Selection.Housekeeper -> if (u.device.clazz == T20) send(u, "clean_V2", v2("start", "entrust")) else if (Capability.Housekeeper in u.has) tryKind(u, "entrust", Capability.Housekeeper, "Housekeeper", v2("start", "entrust")) else unsupported
-            is Selection.Rooms -> if (u.v2) send(u, "clean_V2", v2("start", "spotArea", obj("value" to what.ids.joinToString(","), "count" to plan.passes))) else send(u, "clean", obj("act" to "start", "type" to "spotArea", "content" to what.ids.joinToString(","), "count" to plan.passes))
+            is Selection.Rooms -> if (u.v2) send(u, "clean_V2", v2("start", "spotArea", obj("value" to what.ids.joinToString(","), "count" to (plan.passes ?: 1)))) else send(u, "clean", obj("act" to "start", "type" to "spotArea", "content" to what.ids.joinToString(","), "count" to (plan.passes ?: 1)))
             is Selection.Zones -> {
                 val corners = zones!!.map { z -> listOf(z.left, z.top, z.right, z.bottom).joinToString(",") { it.roundToInt().toString() } }
                 // Cleaned in this order. The official app also ends the last one with a semicolon.
                 val value = corners.singleOrNull() ?: corners.joinToString("") { "$it;" }
                 if (zones.isEmpty() || zones.size > 1 && Capability.SeveralZones !in u.has) unsupported
-                else if (u.v2) send(u, "clean_V2", v2("start", "customArea", obj("value" to value, "count" to plan.passes)))
-                else send(u, "clean", obj("act" to "start", "type" to "customArea", "content" to value, "count" to plan.passes))
+                else if (u.v2) send(u, "clean_V2", v2("start", "customArea", obj("value" to value, "count" to (plan.passes ?: 1))))
+                else send(u, "clean", obj("act" to "start", "type" to "customArea", "content" to value, "count" to (plan.passes ?: 1)))
             }
             // The number has to go as text: robots refuse it as a number.
             is Selection.Saved -> if (Capability.SavedScenarios !in u.has) unsupported else send(u, "clean_V2", obj("act" to "start", "content" to obj("type" to "qcClean", "value" to what.scenario.id)))
@@ -966,16 +1109,32 @@ class EcovacsService(
         return true
     }
 
-    /** The same for robots that hand their path over in pages. It is left as it was unless every page arrives. */
+    /** One reading at a time, on its own so nothing else waits for it. */
+    private fun followPath(u: RobotUnit) { if (u.pathing?.isActive != true) u.pathing = scope.launch { readPath(u) } }
+
+    /**
+     * The same for robots that hand their path over in pages. The first says how many there are, and the rest are
+     * asked for together. What has arrived without gaps is shown meanwhile.
+     */
     private suspend fun readPath(u: RobotUnit) {
-        val all = ArrayList<Point>()
-        for (page in 0 until 100) {
-            val reply = try { exchange(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to page * 200)) } catch (_: IOException) { return } catch (_: LoginRefused) { return }
-            val d = ((reply["resp"] as? JsonObject)?.get("body") as? JsonObject)?.get("data") as? JsonObject ?: return
-            all += runCatching { tracePoints(d.text("traceValue").orEmpty()) }.getOrNull() ?: return
-            if ((page + 1) * 200 >= (d.num("totalCount") ?: return)) break
+        suspend fun page(n: Int): Pair<List<Point>, Int?>? {
+            repeat(2) {
+                val reply = try { u.pathGate.withPermit { u.gate.withPermit { exchange(u, "getMapTrace", obj("pointCount" to PAGE, "traceStart" to n * PAGE)) } } } catch (_: IOException) { null } catch (_: LoginRefused) { return null }
+                val d = ((reply?.get("resp") as? JsonObject)?.get("body") as? JsonObject)?.get("data") as? JsonObject
+                if (d != null) runCatching { tracePoints(d.text("traceValue").orEmpty()) }.getOrNull()?.let { return it to d.num("totalCount") }
+            }
+            return null
         }
-        if (all.size >= u.map.steps) u.map.follow(0, all)
+        val (first, total) = page(0) ?: return
+        // Another clean has begun since the path on screen was kept.
+        u.kept?.let { if (it.trace.take(5) != first.take(minOf(5, it.trace.size))) u.kept = it.copy(trace = emptyList()) }
+        val pages = arrayOfNulls<List<Point>>((((total ?: return) + PAGE - 1) / PAGE).coerceIn(1, 100))
+        fun show() { val ready = pages.takeWhile { it != null }.flatMap { it!! }; if (ready.size > u.map.steps) { u.map.follow(0, ready); publish() } }
+        pages[0] = first; show()
+        coroutineScope { for (n in 1 until pages.size) launch { pages[n] = page(n)?.first; show() } }
+        if (pages.any { it == null }) return
+        u.pathRead = true; publish()
+        if (u.isOut) keepMap(u)
     }
 
     private suspend fun keep(u: RobotUnit, job: Job?, startedAt: Long, exact: Boolean) {
@@ -1068,7 +1227,7 @@ class EcovacsService(
 
     private suspend fun readNumberedMap(u: RobotUnit) = untilMapped(u) { readNumberedMapOnce(u) }
 
-    private suspend fun readNumberedMapOnce(u: RobotUnit): String? {
+    private suspend fun readNumberedMapOnce(u: RobotUnit, status: kotlinx.coroutines.Job? = null): String? {
         val (result, data) = number(u, Topic.MAP, obj("fields" to listOf("mapInfos")))
         val maps = data?.get("mapInfos") as? JsonArray ?: return "map list: ${if (result is Outcome.Failed) why(result) else "empty answer"}"
         u.noMap = maps.isEmpty()
@@ -1080,9 +1239,12 @@ class EcovacsService(
         u.map.maps = maps.mapIndexed { i, it -> SavedMap(it.text("mapId").orEmpty(), it.text("name")?.ifBlank { null } ?: "Map ${i + 1}", it === current) }
         val (drawn, content) = number(u, Topic.MAP, obj("mapId" to id, "fields" to listOf("mapData", "areas", "pos")))
         content?.let { runCatching { numberedMap(u, it) } }
-        if (u.isOut) number(u, Topic.MAP, obj("mapId" to id, "fields" to listOf("mapTraceData"))).second?.let { runCatching { numberedMap(u, it) } }
+        // Whether there is a path to fetch depends on what it is doing. The map itself needn't wait for that.
+        if (u.map.drawable) { u.fresh = true; publish() }
+        status?.join()
+        if (u.isOut) number(u, Topic.MAP, obj("mapId" to id, "fields" to listOf("mapTraceData"))).second?.let { runCatching { numberedMap(u, it) }; u.pathRead = true }
         else missed(u)
-        if (u.map.snapshot() != null) return null
+        if (u.map.drawable) return null
         return "map $id: ${if (drawn is Outcome.Failed) why(drawn) else if (content == null) "empty answer" else "couldn't be drawn"}"
     }
 

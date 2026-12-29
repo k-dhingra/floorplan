@@ -39,7 +39,10 @@ interface CredentialStore {
     suspend fun deviceId(): String
 }
 
-data class SavedLogin(val email: String, val country: String, val uid: String, val accessToken: String)
+data class SavedLogin(val email: String, val country: String, val uid: String, val accessToken: String, val portal: PortalLogin? = null)
+
+/** What robot commands are signed with. It lasts about a week and is renewed from the account token. */
+data class PortalLogin(val userId: String, val token: String, val renewAt: Long)
 
 data class Endpoints(
     val portal: String, val login: String, val authCode: String, val history: String,
@@ -80,6 +83,8 @@ interface RobotService {
     suspend fun remove(robot: RobotId): Outcome
 
     suspend fun refresh(robot: RobotId)
+    /** The robot's settings are on screen. Reads them again unless that was done a moment ago. */
+    fun onSettings(robot: RobotId)
     /**
      * Applies options, sets edge deep clean when given, then starts. If any step fails nothing
      * later is sent, so a clean never starts with the wrong options.
