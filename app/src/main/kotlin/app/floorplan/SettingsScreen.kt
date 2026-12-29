@@ -35,6 +35,8 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
     var naming by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf(false) }
     var mapping by remember { mutableStateOf(false) }
+    var speaking by remember { mutableStateOf(false) }
+    var updating by remember { mutableStateOf(false) }
     val s = robot.state.settings
     fun send(key: Any, work: suspend () -> Outcome) {
         if (pending != null) return
@@ -64,16 +66,14 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
                     }
                 }
                 if (robot.isSilent) Text("The robot isn't answering, so its settings can't be shown.", Modifier.padding(top = 16.dp, start = 4.dp), style = Type.small)
-                val cleaning = listOf(Capability.EdgeDeepClean, Capability.RoomPreferences, Capability.ContinuousCleaning, Capability.CarpetBoost, Capability.ObstacleDetection, Capability.SavedScenarios)
+                val cleaning = listOf(Capability.EdgeDeepClean, Capability.RoomPreferences, Capability.ContinuousCleaning, Capability.CarpetBoost, Capability.ObstacleDetection, Capability.CarpetCare)
                 if (cleaning.any(robot::can)) Section("Cleaning") {
                     toggle(Capability.EdgeDeepClean, "Edge deep clean", s.edgeDeepClean) { Change.SetEdgeDeepClean(it) }
                     toggle(Capability.RoomPreferences, "Use each room's own settings", s.roomPreferences) { Change.SetRoomPreferences(it) }
                     toggle(Capability.ContinuousCleaning, "Resume after charging", s.continuousCleaning) { Change.SetContinuousCleaning(it) }
                     toggle(Capability.CarpetBoost, "More suction on carpet", s.carpetBoost) { Change.SetCarpetBoost(it) }
                     toggle(Capability.ObstacleDetection, "Obstacle detection", s.obstacleDetection) { Change.SetObstacleDetection(it) }
-                    robot.state.scenarios.takeIf { robot.can(Capability.SavedScenarios) }?.forEach { scene ->
-                        LinkRow("Start ${scene.name}", enabled = free && !robot.isOut) { send(scene) { service.clean(robot.id, CleanPlan(Selection.Saved(scene))) } }
-                    }
+                    if (robot.can(Capability.CarpetCare)) Box(Modifier.padding(vertical = 8.dp)) { Picker("Carpets", Carpet.entries, s.carpet, { it.label() }, free) { change(Change.SetCarpet(it)) } }
                 }
                 if (robot.can(Capability.Schedules)) Section("Schedules") { Schedules(robot, free, { change(Change.SaveSchedule(it)) }) { editing = it } }
                 else if (robot.asked && !robot.isSilent) robot.state.schedulesUnread?.let { why ->
@@ -92,11 +92,13 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
                         if (robot.can(Capability.WashMop)) (now == Activity.WashingMop).let { on -> Tile(if (on) "Stop washing" else "Wash mop pads", R.drawable.ic_drop, each, free, on) { act(if (on) Action.StopWashMop else Action.WashMop) } }
                         if (robot.can(Capability.DryMop)) (now == Activity.DryingMop).let { on -> Tile(if (on) "Stop drying" else "Dry mop pads", R.drawable.ic_air, each, free, on) { act(if (on) Action.StopDryMop else Action.DryMop) } }
                     }
+                    toggle(Capability.HotWash, "Wash pads with hot water", s.hotWash) { Change.SetHotWash(it) }
                     if (robot.can(Capability.DryingDuration)) Box(Modifier.padding(vertical = 8.dp)) { Picker("Drying time", listOf(2, 3, 4), s.dryingHours, { "$it hours" }, free) { change(Change.SetDryingHours(it)) } }
                     if (robot.can(Capability.WashInterval)) Box(Modifier.padding(vertical = 8.dp)) { Picker("Wash pads during a clean", listOf(10, 15, 25), s.washIntervalMinutes, { "Every $it min" }, free) { change(Change.SetWashInterval(it)) } }
                 }
                 Section("Sound and quiet hours") {
                     if (robot.can(Capability.Volume)) Volume(s, free) { change(Change.SetVolume(it)) }
+                    if (robot.can(Capability.VoicePacks)) LinkRow("Robot's voice", robot.state.voice?.language) { speaking = true }
                     toggle(Capability.VoiceReports, "Spoken updates", s.voiceReports) { Change.SetVoiceReports(it) }
                     toggle(Capability.VoiceAssistant, "YIKO voice assistant", s.voiceAssistant) { Change.SetVoiceAssistant(it) }
                     if (robot.can(Capability.DoNotDisturb)) {
@@ -130,6 +132,7 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
                     robot.state.totals?.takeIf { robot.can(Capability.Totals) }?.let { Fact("Lifetime", "${it.runs} cleans, ${it.areaM2} m\u00B2, ${it.seconds / 3600} h") }
                     if (robot.can(Capability.History)) LinkRow("Cleaning history", onClick = onHistory)
                     toggle(Capability.ChildLock, "Lock the robot's buttons", s.childLock) { Change.SetChildLock(it) }
+                    if (robot.can(Capability.UpdateFirmware)) LinkRow("Firmware", robot.state.update?.takeIf { it.stage == Update.Stage.Downloading || it.stage == Update.Stage.Installing }?.let { "Updating" } ?: robot.state.firmware) { updating = true }
                     toggle(Capability.AutoUpdate, "Update firmware automatically", s.autoUpdate) { Change.SetAutoUpdate(it) }
                     robot.state.network?.let { n -> n.ssid?.let { Fact("Wi-Fi", if ((n.rssi ?: 0) < -70) "$it, weak signal" else it) }; n.ip?.let { Fact("IP address", it) } }
                     LinkRow("Rename robot", enabled = free) { naming = true }
@@ -141,6 +144,8 @@ fun SettingsScreen(robot: Robot, onBack: () -> Unit, onHistory: () -> Unit, onAd
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
         editing?.let { ScheduleEditor(robot, it) { editing = null } }
         if (mapping) MapsScreen(robot) { mapping = false }
+        if (speaking) VoiceScreen(robot) { speaking = false }
+        if (updating) FirmwareScreen(robot) { updating = false }
     }
     if (naming) NameDialog("Rename robot", robot.name, { naming = false }) { naming = false; send("name") { service.rename(robot.id, it) } }
     if (removing) AlertDialog(

@@ -64,8 +64,14 @@ class Bot:
             self.settings |= {
                 "WorkMode": {"mode": 0}, "CustomAreaMode": {"sweepMode": 0}, "CleanCount": {"count": 1}, "BorderSpin": {"enable": 0, "type": 1}, "CleanPreference": {"enable": 0},
                 "TrueDetect": {"enable": 1}, "ChildLock": {"on": 0}, "VoiceSimple": {"on": 1}, "VoiceAssistantState": {"enable": 1},
-                "AutoEmpty": {"enable": 1, "frequency": "auto"}, "WashInfo": {"interval": 15}, "DryingDuration": {"duration": 120},
+                "AutoEmpty": {"enable": 1, "frequency": "auto"}, "WashInfo": {"interval": 15}, "DryingDuration": {"duration": 120}, "CarpetInfo": {"mode": 0},
             }
+            self.settings["WashInfo"]["mode"] = 1
+        self.voice = {"enable": 1, "type": "EN", "vid": "default", "downloads": [{"status": "idle", "progress": 0, "type": "EN", "vid": "default"}]}
+        self.voice_works, self.update_works, self.update, self.version = True, True, None, "1.7.8"
+        self.scenes = [{"name": "Weeknight", "qcid": "5773", "type": 1, "mid": home.map_id, "content": "1,3,,1,0,30,1,0;1,2,,1,0,30,1,0"}, {"name": "Upstairs only", "qcid": "5469", "type": 1, "mid": "1298761990", "content": "1,0,,1,0,30,0,0"},
+                       {"name": "Patrol", "qcid": "7001", "type": 2, "mid": home.map_id, "content": ""}]
+        self.care = {}  # room number to "passes,suction,water"
         self.life = {"brush": [9000, 18000], "sideBrush": [1000, 9000], "heap": [6200, 9000]}
         if self.t20:
             self.life |= {"roundMop": [7000, 9000], "unitCare": [120, 1800], "dustBag": [40, 60]}
@@ -87,7 +93,7 @@ class Bot:
                 self.settings[topic] |= data
                 if topic in ("Volume", "BorderSpin"): self.push("on" + topic, self.settings[topic])
             return 0, "ok", None
-        if name.startswith("get") and topic in self.settings:
+        if name.startswith("get") and topic in self.settings and topic != "Ota":
             return 0, "ok", self.settings[topic]
         handler = getattr(self, "do_" + name, None)
         return handler(data) if handler else (*UNSUPPORTED, None)
@@ -125,6 +131,38 @@ class Bot:
         else: return 1, "fail", None
         return self.ok()
     def do_playSound(self, _): return self.ok()
+
+    # Voices and firmware follow the official app: deebot_voice_v2 and ota_info_v2.
+    def do_getVoice(self, _): return self.ok(self.voice) if self.new_sched else (*UNSUPPORTED, None)
+    def do_setVoice(self, data):
+        if set(data) != {"enable", "md5", "size", "type", "url", "vid"} or not isinstance(data["size"], str) or data["md5"] != hashlib.md5(data["url"].encode()).hexdigest(): return 5, "bad format", None
+        self.fetching = [data, 0]; return self.ok()
+    def do_getOta(self, _):
+        if not self.new_sched: return (*UNSUPPORTED, None)
+        return self.ok(self.settings["Ota"] | {"ver": self.version, "status": "idle"} | (self.update or {}))
+    def do_ota(self, data):
+        if data != {"act": "start"}: return 5, "bad format", None
+        if self.update_works: self.update = {"status": "downloading", "progress": 1, "result": 0}; self.push("onOta", self.do_getOta(None)[2])
+        return self.ok()
+    def background(self):
+        """Fetching a voice or firmware, a step a second."""
+        if getattr(self, "fetching", None):
+            data, n = self.fetching; self.fetching[1] += 25
+            done = n >= 75; status = ("dld" if done else "dl") if self.voice_works else "error"
+            self.voice = self.voice | {"downloads": [{"status": status, "progress": min(n + 25, 100), "type": data["type"], "vid": data["vid"]}]} | ({"vid": data["vid"], "type": data["type"]} if status == "dld" else {})
+            if status != "dl": self.fetching = None
+            self.push("onVoice", self.voice)
+        if self.update:
+            u = self.update
+            if u["status"] == "downloading": u["progress"] += 20; u["status"] = "upgrading" if u["progress"] > 100 else "downloading"; u["steps"] = 0
+            elif u["status"] == "upgrading": u["steps"] += 1
+            if u.get("steps", 0) > 4: self.update, self.version = None, "1.9.2"
+            self.push("onOta", self.do_getOta(None)[2])
+
+    def do_getQuickCommand(self, data):
+        if not self.t20: return (*UNSUPPORTED, None)
+        if data != {"type": "1,2"}: return 5, "bad format", None
+        return self.ok({"mid": self.home.map_id, "sort": "", "array": self.scenes})
     def do_setRelocationState(self, _): return self.ok()
 
     def do_getLifeSpan(self, wanted): return self.ok([{"type": t, "left": self.life[t][0], "total": self.life[t][1]} for t in wanted if t in self.life])
@@ -169,6 +207,9 @@ class Bot:
 
     def edit_room(self, x):
         i = int(x["mssid"]); name, kind, l, b, r, t = self.home.rooms[i]
+        if x["act"] == "mod":
+            count, speed, amount = map(int, x["cleanset"].split(",")); assert count in (1, 2) and speed in (1000, 0, 1, 2) and amount in (1, 2, 3, 4), x
+            self.care[i] = x["cleanset"]; return
         if x["act"] == "rename": self.home.rooms[i] = (x["name"], kind, l, b, r, t); return
         (x1, y1), (x2, y2) = [tuple(map(int, p.split(","))) for p in x["value"].split(";")]
         new = max(self.home.rooms) + 1
@@ -220,7 +261,7 @@ class Bot:
         name, kind, l, b, r, t = self.home.rooms[i]
         # The T20 compresses outlines; the 920 sends plain text.
         shape = {"value": squeeze(self.home.outline(i).encode()), "compress": 1} if self.t20 else {"value": self.home.outline(i)}
-        return self.ok(base | shape | {"name": name, "subtype": str(kind or 15), "seqIndex": 0, "count": 0, "totalCount": 0})
+        return self.ok(base | shape | ({"cleanset": self.care.get(i, "1,0,2")} if self.t20 else {}) | {"name": name, "subtype": str(kind or 15), "seqIndex": 0, "count": 0, "totalCount": 0})
 
     def do_setMapSubSet(self, data):
         if data["type"] == "ar": self.edit_room(data); return self.ok()
@@ -245,7 +286,9 @@ class Bot:
             kind = data["type"]
             boxes = [r[2:] for r in self.home.rooms.values()]
             if kind == "spotArea": boxes = [self.home.rooms[int(i)][2:] for i in data["content"].split(",")]
-            elif kind == "customArea": boxes = [tuple(map(float, data["content"].split(",")))]
+            elif kind == "customArea":
+                boxes = [tuple(map(float, z.split(","))) for z in data["content"].split(";") if z]
+                if len(boxes) > 1 and self.clazz == "vi829v": return 5, "format error", None
             elif kind != "auto": return 20011, "unknown type", None
             self.leave(kind, self.home.path(boxes * int(data.get("count", 1)), self.settings.get("BorderSpin", {}).get("enable")))
         elif act == "pause" and self.state == "clean": self.motion = "pause"
@@ -262,6 +305,10 @@ class Bot:
             self.push("onStationState", self.station_state())
         elif kind == "quickBuilding": self.leave(kind, self.home.path([r[2:] for r in self.home.rooms.values()], False)); self.push("onCleanInfo", self.info())
         elif kind == "entrust": self.leave("entrust", self.home.path([r[2:] for r in self.home.rooms.values()], False)); self.push("onCleanInfo", self.info())
+        elif kind == "qcClean":
+            scene = next((s for s in self.scenes if s["qcid"] == data["content"]["value"]), None)  # a number instead of text matches nothing
+            if not scene or data != {"act": "start", "content": {"type": "qcClean", "value": scene["qcid"]}}: return 5, "format error", None
+            self.leave("qcClean", self.home.path([self.home.rooms[int(p.split(",")[1])][2:] for p in scene["content"].split(";")], False)); self.push("onCleanInfo", self.info())
         elif kind == "mapPoint":
             self.leave("mapPoint", [tuple(map(float, data["content"]["value"].split(",")))]); self.push("onCleanInfo", self.info())
         else: return 20011, "unknown type", None
@@ -321,7 +368,7 @@ class Bot:
             self.state, self.charging = "idle", True
             self.push("onCleanInfo", self.info()); self.push("onChargeState", {"isCharging": 1, "mode": "slot"})
 
-    def header(self): return {"pri": 1, "tzm": 660, "ts": str(int(time.time() * 1000)), "ver": "0.0.1", "fwVer": "1.7.8" if self.t20 else "10.0.6" if isinstance(self, Neo) else "1.4.6", "hwVer": "0.1.1"}
+    def header(self): return {"pri": 1, "tzm": 660, "ts": str(int(time.time() * 1000)), "ver": "0.0.1", "fwVer": self.version if self.t20 else "10.0.6" if isinstance(self, Neo) else "1.4.6", "hwVer": "0.1.1"}
 
     def push(self, name, data):
         if self.online:
@@ -398,6 +445,7 @@ class N20(Bot):
         # As a real T20 does: it also answers for a station, obstacle sensor and voice assistant it doesn't have.
         self.settings = Bot(self.cloud, "x", "p1jij8", "", "", self.home).settings
     def do_getStationState(self, _): return self.ok(self.station_state())
+    def do_getQuickCommand(self, _): return self.ok({"array": []})
     def do_clean(self, _): return (*UNSUPPORTED, None)
     def do_getCleanInfo(self, _): return (*UNSUPPORTED, None)
     def do_getCleanInfo_V2(self, _):
@@ -521,7 +569,7 @@ class Cloud:
     def run(self):
         while True:
             time.sleep(1)
-            for bot in list(self.bots.values()): bot.tick(self.speed)
+            for bot in list(self.bots.values()): bot.tick(self.speed); bot.background()
 
     def login(self, path, q):
         parts = path.split("/")  # /v1/private/{country}/{lang}/{deviceId}/{appCode}/{appVersion}/{channel}/{deviceType}/...
@@ -577,7 +625,7 @@ class Cloud:
         if self.tokens.get(body.get("auth", {}).get("token"), 0) < time.time(): return {"ret": "fail", "result": "fail", "errno": 3, "error": "auth error"}
         user = self.owners[body["auth"]["token"]]
         if "devices" in body.get("todo", "").lower() or "DeviceList" in body.get("todo", ""):
-            return {"ret": "ok", "result": "ok", "todo": "result", "devices": [{"did": b.did, "name": b.did, "class": b.clazz, "resource": b.res, "nick": b.nick, "company": "eco-ng", "deviceName": b.model, "icon": "https://portal-ww.ecouser.net/api/pim/file/get/" + ("66e39a439dd37c10de285999" if isinstance(b, Neo) else "606278d3fc527c00087fdb08"), "status": int(b.online)} for b in self.bots.values() if b.owner == user]}
+            return {"ret": "ok", "result": "ok", "todo": "result", "devices": [{"did": b.did, "name": b.did, "class": b.clazz, "resource": b.res, "nick": b.nick, "company": "eco-ng", "deviceName": b.model, "icon": "https://portal-ww.ecouser.net/api/pim/file/get/" + ("66e39a439dd37c10de285999" if isinstance(b, Neo) else "6411873116d2f22991fc1bbc" if b.t20 else "606278d3fc527c00087fdb08"), "status": int(b.online)} for b in self.bots.values() if b.owner == user]}
         if body.get("td") == "PreWifiConfig": self.note("PreWifiConfig", body["sck"]); self.expected.add(body["sck"]); return {"ret": "ok"}
         if body.get("td") == "PollSCResult":
             bot = self.arrived.get(body["sck"])
@@ -589,6 +637,17 @@ class Cloud:
             else: self.bots.pop(body["did"])
             return {"ret": "ok", "result": "ok"}
         if path == "lg/log.do": self.note("GetCleanLogs", did=body["did"]); return {"ret": "ok", "logs": [] if isinstance(self.bots[body["did"]], Neo) else self.bots[body["did"]].logs}
+        if path.startswith("pim/"):
+            if self.headers.get("token") != body["auth"]["token"] or self.headers.get("appid") != "ecovacs": return {"code": -1000, "error": "token is empty"}  # as the real server says it
+            self.note(path, {k: v for k, v in body.items() if k != "auth"})
+            if path == "pim/v2/voice/getLanuages": return {"code": 0, "voices": [{"voiceLang": "EN", "languageName": "English"}, {"voiceLang": "DE", "languageName": "Deutsch"}]}
+            def pack(i, name, desc): url = f"https://voices.ecouser.net/{body['voiceLang']}/{i}.tar.gz"; return {"id": i, "name": name, "desc": desc, "voiceLang": body["voiceLang"], "voiceUrl": url, "voiceMd5": hashlib.md5(url.encode()).hexdigest(), "voiceSize": 1843200, "sampleVoiceUrl": f"http://{self.headers['Host']}/pic.png", "isDefault": i == "default"}
+            return {"code": 0, "voices": [pack("default", "Standard", ""), pack("v-calm", "Calm", "Quieter and slower"), pack("v-kid", "Playful", "")]}
+        if path == "appsvr/ota/firmware":
+            bot = self.bots[body["did"]]; self.note("ota/firmware", {k: v for k, v in body.items() if k != "auth"}, bot.did)
+            assert (body["mid"], body["sn"], body["module"]) == (bot.clazz, bot.did, "fw0"), body
+            if body["ver"] == "1.9.2" or not bot.t20: return {"code": -1}
+            return {"version": "1.9.2", "force": False, "fw0": {"changeLog": base64.b64encode("Better obstacle avoidance.\nFixes a map error.".encode()).decode()}}
         if path != "iot/devmanager.do": return {"ret": "fail", "errno": 404}
         bot, name = self.bots[body["toId"]], body["cmdName"]
         data = body["payload"].get("body", {}).get("data")
@@ -610,7 +669,7 @@ class Cloud:
     def control(self, path):
         part = path.strip("/").split("/")
         if part[0] == "log": return self.log
-        if part[0] == "state": return {b.did: {"state": b.state, "motion": b.motion, "station": b.station, "settings": b.settings, "bounds": b.home.bounds, "map": b.home.map_id, "maps": b.home.maps, "multi": b.multi, "life": b.life, "sched": b.sched, "rooms": b.home.rooms, "nick": b.nick, "neo": getattr(b, "neo", None)} for b in self.bots.values()}
+        if part[0] == "state": return {b.did: {"state": b.state, "motion": b.motion, "station": b.station, "settings": b.settings, "bounds": b.home.bounds, "map": b.home.map_id, "maps": b.home.maps, "multi": b.multi, "life": b.life, "sched": b.sched, "rooms": b.home.rooms, "nick": b.nick, "care": b.care, "voice": b.voice, "version": b.version, "neo": getattr(b, "neo", None)} for b in self.bots.values()}
         if part[0] == "reset": self.broker.drop(); self.reset()
         elif part[0] == "add-neo": self.bots["neo-0001"] = Neo(self, "neo-0001", part[1], "Neo", "DEEBOT NEO 2.0", homes()[1])
         elif part[0] == "add-n20": self.bots["n20-0001"] = N20(self, "n20-0001", "kr0277", "N20", "DEEBOT N20", homes()[1]); self.bots["n20-0001"].housekeeper = part[1]
@@ -618,6 +677,9 @@ class Cloud:
         elif part[0] == "dock-drift": b = self.bots[part[1]]; b.dock, b.pos, b.angle = (300, 350), (300.0, 800.0), 90; b.push("onPos", b.where())
         elif part[0] == "missed-clean": self.bots[part[1]].missed()
         elif part[0] == "map-quiet": self.bots[part[1]].map_quiet = int(part[2])
+        elif part[0] == "app-release": self.release = part[1]
+        elif part[0] == "voice-fails": self.bots[part[1]].voice_works = False
+        elif part[0] == "update-ignored": self.bots[part[1]].update_works = False
         elif part[0] == "map-unfinished": self.bots[part[1]].unbuilt = True
         elif part[0] == "no-maps": h = self.bots[part[1]].home; h.maps, h.map_id = [], "0"
         elif part[0] == "refuse-multi": self.bots[part[1]].do_setMultiMapState = lambda _: (1, "fail", None)
@@ -672,6 +734,14 @@ class Web(BaseHTTPRequestHandler):
             if not isinstance(bot, Neo) or not bot.online: return self.reply(None)
             answer = bot.number(topic, data)
             return self.reply({"body": {"code": 1, "msg": "unknown topic"}} if answer == 1 else {"body": {"code": 0, "msg": "ok"} | ({} if answer is None else {"data": answer})})
+        if url.path.startswith("/github/"):
+            kind = getattr(cloud, "release", "none"); apk = Path(__file__).parent.parent / "artifacts/update-test.apk"
+            if url.path == "/github/app.apk":
+                data = apk.read_bytes()
+                if kind == "damaged": data = data[:-1] + bytes([data[-1] ^ 1])
+                self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+            if kind == "none": return self.reply({"message": "Not Found"}, 404)
+            return self.reply({"tag_name": "v99.0.0", "body": "Scenarios and voices.", "assets": [{"name": "Floorplan-99.0.0.apk", "size": apk.stat().st_size, "digest": "sha256:" + hashlib.sha256(apk.read_bytes()).hexdigest(), "browser_download_url": f"http://{self.headers['Host']}/github/app.apk"}]})
         if url.path == "/pic.png":
             if cloud.tokens.get(self.headers["token"], 0) < time.time(): return self.reply({"error": "token"}, 401)
             cloud.note("picture"); png = picture()
@@ -681,6 +751,7 @@ class Web(BaseHTTPRequestHandler):
         if url.path.endswith("/dln/api/log/clean_result/list"):
             if cloud.tokens.get(json.loads(q["auth"])["token"], 0) < time.time(): return self.reply({"code": 3, "msg": "auth error"})
             cloud.note("clean_result", did=q["did"]); return self.reply({"code": 0, "data": [] if isinstance(cloud.bots[q["did"]], Neo) else [x | {"imageUrl": f"http://{self.headers['Host']}/pic.png" if i == 1 else ""} for i, x in enumerate(cloud.bots[q["did"]].logs)]})
+        cloud.headers = self.headers
         self.reply(cloud.portal(url.path.removeprefix("/api/"), json.loads(raw or b"{}"), q))
     do_GET = do_POST = serve
 

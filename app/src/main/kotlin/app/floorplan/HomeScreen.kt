@@ -36,6 +36,7 @@ import java.net.URL
 import java.util.UUID
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -137,19 +138,29 @@ private fun RobotRoom(robot: Robot, link: Link, modifier: Modifier, onOpen: () -
     }
 }
 
-/** Known models ship with the app, so they show offline. Others use the photo Ecovacs lists for them. */
+/** The photo Ecovacs lists for the model, kept on this phone once fetched. Two models have a drawing for when it can't be had. */
 @Composable
 fun robotPhoto(robot: Robot): Painter? {
-    when (robot.deviceClass) {
-        "p1jij8" -> return painterResource(R.drawable.robot_t20_omni)
-        "vi829v" -> return painterResource(R.drawable.robot_ozmo_920)
-    }
     val context = LocalContext.current
-    return produceState<Painter?>(null, robot.photo) { value = robot.photo?.let { download(context, it) } }.value
+    var missing by remember(robot.photo) { mutableStateOf(robot.photo == null) }
+    val photo by produceState<Painter?>(null, robot.photo) {
+        val url = robot.photo ?: return@produceState
+        while (true) {
+            value = download(context, url)
+            missing = value == null
+            if (!missing) break
+            delay(30_000)
+        }
+    }
+    return photo ?: if (!missing) null else when (robot.deviceClass) {
+        "p1jij8" -> painterResource(R.drawable.robot_t20_omni)
+        "vi829v" -> painterResource(R.drawable.robot_ozmo_920)
+        else -> null
+    }
 }
 
 private suspend fun download(context: Context, url: String): Painter? = withContext(Dispatchers.IO) {
-    val file = File(context.cacheDir, "photo-" + UUID.nameUUIDFromBytes(url.toByteArray()))
+    val file = File(context.filesDir, "photo-" + UUID.nameUUIDFromBytes(url.toByteArray()))
     try {
         if (!file.exists()) {
             val bytes = URL(url).openConnection().run { connectTimeout = 10_000; readTimeout = 10_000; getInputStream().use { it.readBytes() } }

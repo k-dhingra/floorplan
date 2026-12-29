@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
         if (state == null) showOwner(intent)
     }
 
-    override fun onStart() { super.onStart(); floorplan.profiles.onForeground() }
+    override fun onStart() { super.onStart(); floorplan.profiles.onForeground(); floorplan.updater.checkNowAndThen() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); showOwner(intent) }
     private fun showOwner(intent: Intent) { intent.getStringExtra(ROBOT)?.let(floorplan.profiles::showOwner) }
@@ -117,7 +117,7 @@ private fun SignedIn(service: RobotService, session: Session.SignedIn) {
         at == Page.App -> AppSettings({ page = Page.Home }, if (session.country == "CN") null else ({ page = Page.Password }))
         at == Page.Password -> ResetPassword(service, session.email, session.country, known = true) { page = Page.App }
         robot == null -> Column { HomeBar { page = Page.App }; NoRobots(service, link) { add(false) } }
-        at == Page.Home -> Column { HomeBar { page = Page.App }; HomeScreen(robots, link, homeScroll, { chosen = it.did; page = Page.Robot }, { chosen = it.did; add(true) }, { add(false) }) }
+        at == Page.Home -> Column { HomeBar { page = Page.App }; UpdateNotice { page = Page.App }; HomeScreen(robots, link, homeScroll, { chosen = it.did; page = Page.Robot }, { chosen = it.did; add(true) }, { add(false) }) }
         at == Page.Robot -> RobotScreen(robot, link, { page = Page.Home }) { page = Page.Settings }
         at == Page.Settings -> SettingsScreen(robot, { page = Page.Robot }, { page = Page.History }) { add(true) }
         at == Page.History -> HistoryScreen(robot) { page = Page.Settings }

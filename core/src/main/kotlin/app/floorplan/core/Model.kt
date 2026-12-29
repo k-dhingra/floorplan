@@ -36,6 +36,7 @@ enum class Capability {
     MultiMap, EditBoundaries, MergeRooms, SavedScenarios, RoomPreferences,
     EmptyDustbin, AutoEmpty, WashMop, DryMop, DryingDuration, WashInterval,
     ContinuousCleaning, CarpetBoost, ObstacleDetection, ChildLock, VoiceAssistant, VoiceReports,
+    SeveralZones, RoomCare, CarpetCare, HotWash, VoicePacks, UpdateFirmware,
     Volume, DoNotDisturb, Schedules, AutoUpdate, Consumables, History, Totals, Network, Locate, Relocate, RoomPasses, EditRooms, SwitchMap, QuickMap,
 }
 
@@ -69,7 +70,22 @@ data class RobotState(
     val mapUnread: String? = null,
     /** Out drawing a new map rather than cleaning. */
     val mapping: Boolean = false,
+    val voice: Voice? = null,
+    val update: Update? = null,
 )
+
+/** The voice the robot speaks with. */
+data class Voice(val id: String?, val language: String?, val on: Boolean, val download: Download? = null)
+/** [percent] is null when the robot doesn't say. */
+data class Download(val voiceId: String?, val stage: Stage, val percent: Int?) { enum class Stage { Running, Done, Failed } }
+data class VoiceLanguage(val code: String, val name: String)
+/** One voice Ecovacs offers for a model. The robot fetches it by itself from [url]. */
+data class VoicePack(val id: String, val language: String, val name: String, val about: String?, val url: String, val md5: String, val bytes: Int, val sample: String?)
+
+/** A firmware update under way or just over. Null while there is nothing to tell. */
+data class Update(val stage: Stage, val percent: Int?) { enum class Stage { Downloading, Installing, Done, Failed } }
+/** What Ecovacs has for a robot. [version] is null when it already has the newest. */
+data class Firmware(val version: String?, val notes: String?)
 
 data class Fault(val code: Int, val message: String)
 data class Job(val areaM2: Int?, val seconds: Int?, val kind: String?)
@@ -82,6 +98,8 @@ enum class Suction { Quiet, Standard, Max, MaxPlus }
 enum class Water { Low, Medium, High, UltraHigh }
 /** How closely the robot covers the floor. ECOVACS HOME calls this cleaning efficiency, and the first one fast. */
 enum class Depth { Quick, Standard, Deep }
+/** What to do on meeting a carpet, in the order the robot numbers them. */
+enum class Carpet { Automatic, Avoid, Include }
 enum class WorkMode { VacuumAndMop, Vacuum, Mop, MopAfterVacuum }
 
 data class Settings(
@@ -107,6 +125,8 @@ data class Settings(
     val doNotDisturb: QuietHours? = null,
     /** Keeps a map for each floor instead of only the latest. */
     val multiMap: Boolean? = null,
+    val carpet: Carpet? = null,
+    val hotWash: Boolean? = null,
 )
 
 /** Null times: this robot does not say what they are. */
@@ -118,7 +138,8 @@ data class Schedule(
     /** The map its rooms belong to, when the robot says. */
     val mapId: String? = null,
 )
-data class Scenario(val id: String, val name: String, val payload: String)
+/** A clean set up in ECOVACS HOME and kept on the robot. [mapId] is null when it fits any map. */
+data class Scenario(val id: String, val name: String, val mapId: String?)
 
 data class CleaningRecord(
     val id: String, val startedAt: Long, val seconds: Int, val areaM2: Int,
@@ -133,7 +154,9 @@ data class CleaningRecord(
 data class Point(val x: Float, val y: Float)
 data class Pose(val x: Float, val y: Float, val degrees: Float)
 data class Zone(val left: Float, val top: Float, val right: Float, val bottom: Float)
-data class RoomArea(val id: Int, val name: String, val outline: List<Point>)
+data class RoomArea(val id: Int, val name: String, val outline: List<Point>, val care: RoomCare? = null)
+/** How one room is cleaned while each room uses its own settings. */
+data class RoomCare(val passes: Int, val suction: Suction, val water: Water)
 enum class BoundaryKind { NoGo, NoMop }
 /** Two points are a wall; four or more are a closed area. */
 data class Boundary(val id: Int, val kind: BoundaryKind, val points: List<Point>)
@@ -206,6 +229,11 @@ sealed interface Change {
     data class AddBoundary(val kind: BoundaryKind, val points: List<Point>) : Change
     data class RemoveBoundary(val boundary: Boundary) : Change
     data class MergeRooms(val ids: List<Int>) : Change
+    data class SetRoomCare(val id: Int, val care: RoomCare) : Change
+    data class SetCarpet(val v: Carpet) : Change
+    data class SetHotWash(val on: Boolean) : Change
+    /** Has the robot fetch and use this voice. */
+    data class UseVoice(val pack: VoicePack) : Change
     data class RenameRoom(val id: Int, val name: String) : Change
     data class SplitRoom(val id: Int, val from: Point, val to: Point) : Change
     /** An empty id adds a new schedule. */
@@ -213,4 +241,4 @@ sealed interface Change {
     data class DeleteSchedule(val id: String) : Change
 }
 
-enum class Action { Pause, Resume, Stop, Dock, Locate, EmptyDustbin, WashMop, StopWashMop, DryMop, StopDryMop, Relocate, QuickMap }
+enum class Action { Pause, Resume, Stop, Dock, Locate, EmptyDustbin, WashMop, StopWashMop, DryMop, StopDryMop, Relocate, QuickMap, UpdateFirmware }

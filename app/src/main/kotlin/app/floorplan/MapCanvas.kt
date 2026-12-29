@@ -82,7 +82,7 @@ fun RoomArea.contains(p: Point): Boolean {
     return inside
 }
 
-private fun RoomArea.middle(): Point {
+internal fun RoomArea.middle(): Point {
     val mean = Point(outline.map { it.x }.average().toFloat(), outline.map { it.y }.average().toFloat())
     if (contains(mean)) return mean
     // L-shaped rooms: take the widest horizontal span through a few rows instead.
@@ -110,6 +110,8 @@ private class Name(val room: RoomArea, val text: TextLayoutResult, val at: Offse
 fun MapCanvas(
     map: FloorMap, modifier: Modifier = Modifier, selected: List<Int> = emptyList(), drafts: List<Draft> = emptyList(),
     marked: Boundary? = null, showTrace: Boolean = true, pickable: Boolean = false, docked: Boolean = false,
+    /** The draft that buttons act on, when there are several. */
+    active: Int = 0,
     onDraft: (Int, Draft) -> Unit = { _, _ -> }, onTap: (Point) -> Unit = {},
 ) {
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -197,7 +199,7 @@ fun MapCanvas(
                         }
                     } while (event.changes.any { it.pressed })
                     // An even pinch hardly moves its centre, but it is no tap.
-                    if (fingers == 1 && moved <= viewConfiguration.touchSlop && grabbed == null) latestTap(latest.world(down.position))
+                    if (fingers == 1 && moved <= viewConfiguration.touchSlop) { if (grabbed == null) latestTap(latest.world(down.position)) else latestDraft(grabbed.first, grabbed.second) }
                 }
             },
         ) {
@@ -214,7 +216,7 @@ fun MapCanvas(
                 map.boundaries.forEach { boundary(view, it, it == marked) }
             }
             withTransform({ translate(corner.x, corner.y); scale(k, k, Offset.Zero) }) { drawImage(d.image, alpha = shown) }
-            drafts.forEach { draft(view, it) }
+            drafts.forEachIndexed { i, d -> draft(view, d, if (drafts.size > 1) measurer.measure("${i + 1}", Type.title.copy(color = Ink.main)) else null, i == active) }
             names.forEach { label(it) }
             // Its own position can be off by the thickness of a wall, but on the dock there is only one place it can be.
             val robot = if (docked && dock != null) dock.near((ROBOT + 85) * enlarged(view) - BACK).let { Pose(it.x, it.y, dock.degrees) } else map.robot
@@ -290,13 +292,16 @@ private fun DrawScope.boundary(view: View, b: Boundary, marked: Boolean) {
     drawPath(path, colour, style = Stroke((if (marked) 3.5f else 2f).dp.toPx(), pathEffect = if (b.kind == BoundaryKind.NoMop) PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) else null))
 }
 
-private fun DrawScope.draft(view: View, d: Draft) {
+/** Zones are numbered in the order they will be cleaned. */
+private fun DrawScope.draft(view: View, d: Draft, number: TextLayoutResult?, active: Boolean) {
     val a = view.screen(d.a); val b = view.screen(d.b)
     if (d.line) drawLine(noGo, a, b, 3.dp.toPx(), StrokeCap.Round) else {
         val at = Offset(min(a.x, b.x), min(a.y, b.y)); val size = Size(abs(a.x - b.x), abs(a.y - b.y))
-        drawRect(Ink.main.copy(alpha = .18f), at, size)
-        drawRect(Ink.main, at, size, style = Stroke(2.dp.toPx()))
+        drawRect(Ink.main.copy(alpha = if (active) .24f else .1f), at, size)
+        drawRect(Ink.main, at, size, style = Stroke((if (active) 2.5f else 1.5f).dp.toPx()))
+        number?.let { drawText(it, topLeft = at + Offset((size.width - it.size.width) / 2, (size.height - it.size.height) / 2)) }
     }
+    if (!active) return
     listOf(a, b).forEach { drawCircle(Color.White, 9.dp.toPx(), it); drawCircle(Ink.main, 9.dp.toPx(), it, style = Stroke(2.dp.toPx())) }
 }
 

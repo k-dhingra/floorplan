@@ -39,6 +39,8 @@ fun goodPassword(text: String) = text.length in 8..32 &&
 
 internal data class PortalLogin(val userId: String, val token: String, val renewAt: Long)
 internal data class Device(val did: String, val clazz: String, val resource: String, val name: String, val model: String, val photo: String? = null,
+    /** The serial number printed on the robot. */
+    val serial: String = "",
     /** Where numbered commands go, and what Ecovacs says about the robot being online. */
     val host: String? = null, val online: Boolean? = null, val layout: String = "",
 )
@@ -152,7 +154,7 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
                 val did = it.text("did") ?: return@forEach
                 val model = it.text("deviceName") ?: it.text("name") ?: "Ecovacs robot"
                 found[did] = Device(did, it.text("class").orEmpty(), it.text("resource").orEmpty(), it.text("nick")?.ifBlank { null } ?: model, model, it.text("icon")?.trim()?.takeIf { url -> url.startsWith("https://") },
-                    host = it["service"].text("mqs"), online = it.on("status"), layout = it.text("UILogicId").orEmpty())
+                    serial = it.text("name").orEmpty(), host = it["service"].text("mqs"), online = it.on("status"), layout = it.text("UILogicId").orEmpty())
             }
         }
         return found.values.toList()
@@ -178,6 +180,19 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
                 .post(body.toString().toRequestBody("application/octet-stream".toMediaType())).build(), emptyAllowed = true,
         )
     }
+
+    // Voices and firmware, as ECOVACS HOME 3.18.0 asks for them.
+    suspend fun voiceLanguages(who: PortalLogin, of: Device): JsonArray = catalogue(who, "v2/voice/getLanuages", obj("mid" to of.clazz)) // Ecovacs' own spelling.
+    suspend fun voices(who: PortalLogin, of: Device, language: String): JsonArray = catalogue(who, "voice/get", obj("voiceLang" to language, "mid" to of.clazz))
+    private suspend fun catalogue(who: PortalLogin, path: String, question: JsonObject): JsonArray {
+        val r = post("pim/$path", question, who, headers = mapOf("token" to who.token, "appid" to "ecovacs"))
+        if (r.num("code") != 0) throw PortalRefused(r.text("error") ?: r.text("msg") ?: "code ${r.text("code")}")
+        return r["voices"] as? JsonArray ?: JsonArray(emptyList())
+    }
+
+    suspend fun firmware(who: PortalLogin, of: Device, version: String): JsonObject = post("appsvr/ota/firmware", obj(
+        "mid" to of.clazz, "sn" to of.serial, "did" to of.did, "ver" to version, "module" to "fw0", "appver" to "3.18.0", "appplat" to "android", "lang" to "EN", "ts" to clock().toString(),
+    ), who)
 
     /** Tells Ecovacs to expect a robot carrying this code. */
     suspend fun expectRobot(who: PortalLogin, code: String) {
@@ -252,11 +267,11 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         if (args != null) putJsonObject("body") { put("data", args) }
     }
 
-    private suspend fun post(path: String, body: JsonObject, who: PortalLogin? = null, query: Map<String, String> = emptyMap()): JsonObject {
+    private suspend fun post(path: String, body: JsonObject, who: PortalLogin? = null, query: Map<String, String> = emptyMap(), headers: Map<String, String> = emptyMap()): JsonObject {
         val url = "${at.portal}/api/$path".toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val full = if (who == null) body else JsonObject(body + ("auth" to obj("with" to "users", "userid" to who.userId, "realm" to "ecouser.net", "token" to who.token, "resource" to deviceId)))
         return call(
-            Request.Builder().url(url).header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 5.1.1; A5010 Build/LMY48Z)")
+            Request.Builder().url(url).header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 5.1.1; A5010 Build/LMY48Z)").apply { headers.forEach { (k, v) -> header(k, v) } }
                 .post(full.toString().toRequestBody("application/json".toMediaType())).build(),
         )
     }

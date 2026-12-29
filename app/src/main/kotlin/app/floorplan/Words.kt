@@ -27,6 +27,7 @@ fun Activity?.label() = when (this) {
 fun Suction.label() = when (this) { Suction.Quiet -> "Quiet"; Suction.Standard -> "Standard"; Suction.Max -> "Max"; Suction.MaxPlus -> "Max+" }
 fun Water.label() = when (this) { Water.Low -> "Low"; Water.Medium -> "Medium"; Water.High -> "High"; Water.UltraHigh -> "Very high" }
 fun Depth.label() = when (this) { Depth.Quick -> "Quick"; Depth.Standard -> "Standard"; Depth.Deep -> "Deep" }
+fun Carpet.label() = when (this) { Carpet.Automatic -> "Automatic"; Carpet.Avoid -> "Go around"; Carpet.Include -> "Clean it" }
 fun WorkMode.label() = when (this) {
     WorkMode.VacuumAndMop -> "Vacuum and mop"
     WorkMode.Vacuum -> "Vacuum"

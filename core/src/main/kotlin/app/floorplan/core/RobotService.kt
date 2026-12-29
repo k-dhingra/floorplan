@@ -89,6 +89,12 @@ interface RobotService {
     suspend fun act(robot: RobotId, action: Action): Outcome
     /** Sends the change, then re-reads the setting; [Outcome.Done] means the robot confirmed it. */
     suspend fun change(robot: RobotId, change: Change): Outcome
+    suspend fun voiceLanguages(robot: RobotId): Result<List<VoiceLanguage>>
+    suspend fun voices(robot: RobotId, language: String): Result<List<VoicePack>>
+    /** A short recording of that voice, to play on this phone. */
+    suspend fun voiceSample(pack: VoicePack): ByteArray?
+    /** Asks Ecovacs whether there is newer firmware. Nothing is installed by asking. */
+    suspend fun firmware(robot: RobotId): Result<Firmware>
     suspend fun history(robot: RobotId): Result<List<CleaningRecord>>
     /** The map of a past clean with its path, when this phone kept it. */
     suspend fun cleanMap(robot: RobotId, record: CleaningRecord): FloorMap?

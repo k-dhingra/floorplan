@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,7 +27,8 @@ import androidx.compose.ui.unit.sp
 import app.floorplan.core.*
 import kotlinx.coroutines.launch
 
-enum class What(val label: String) { Rooms("Rooms"), Zones("Zone"), Home("Whole home"), Housekeeper("Housekeeper") }
+enum class What(val label: String) { Rooms("Rooms"), Zones("Zone"), Home("Whole home"), Housekeeper("Housekeeper"), Scenario("Scenario") }
+private const val MOST_ZONES = 5
 
 /** The clean being set up. Kept per robot while the app is open, so switching robots loses nothing. */
 class Setup {
@@ -35,6 +37,10 @@ class Setup {
     var what by mutableStateOf(What.Rooms)
     var rooms by mutableStateOf(emptyList<Int>())
     var zones by mutableStateOf(emptyList<Draft>())
+    /** The zone last touched. */
+    var zone by mutableIntStateOf(0)
+    /** A clean kept on the robot, by its number. */
+    var scenario by mutableStateOf<String?>(null)
     var mode by mutableStateOf<WorkMode?>(null)
     var suction by mutableStateOf<Suction?>(null)
     var water by mutableStateOf<Water?>(null)
@@ -69,7 +75,7 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
     LaunchedEffect(map?.id) {
         val id = map?.id ?: return@LaunchedEffect
         // Room 3 downstairs is a different room upstairs.
-        if (setup.map != null && setup.map != id) { setup.rooms = emptyList(); setup.zones = emptyList() }
+        if (setup.map != null && setup.map != id) { setup.rooms = emptyList(); setup.zones = emptyList(); setup.scenario = null }
         setup.map = id
     }
     val saved = LocalContext.current.floorplan.savedCleans
@@ -110,8 +116,9 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
                     map, Modifier.fillMaxSize(),
                     selected = if (choosing && setup.what == What.Rooms) setup.rooms else emptyList(),
                     drafts = if (choosing && setup.what == What.Zones) setup.zones else emptyList(),
+                    active = setup.zone,
                     showTrace = robot.isOut, pickable = pick, docked = robot.state.onDock,
-                    onDraft = { i, d -> setup.zones = setup.zones.toMutableList().also { if (i in it.indices) it[i] = d } },
+                    onDraft = { i, d -> setup.zones = setup.zones.toMutableList().also { if (i in it.indices) it[i] = d }; setup.zone = i },
                     onTap = { point ->
                         when {
                             tool == Tool.GoTo -> { tool = Tool.None; run { service.goTo(robot.id, point) } }
@@ -120,6 +127,10 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
                         }
                     },
                 )
+                if (choosing && setup.what == What.Zones && setup.zones.isNotEmpty() && robot.can(Capability.SeveralZones)) Row(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 10.dp), Arrangement.spacedBy(8.dp)) {
+                    if (setup.zones.size > 1) QuietButton("Remove zone ${setup.zone + 1}") { setup.zones = setup.zones.filterIndexed { i, _ -> i != setup.zone }; setup.zone = setup.zones.lastIndex }
+                    if (setup.zones.size < MOST_ZONES) QuietButton("Add a zone") { setup.zones += map.nextZone(setup.zones); setup.zone = setup.zones.lastIndex }
+                }
                 if (map.remembered) Text(robot.state.mapUnread?.let { "Last saved map. The current one didn't load: $it" } ?: "Last saved map. Getting the current one.", Modifier.align(Alignment.TopStart).fillMaxWidth().background(Ink.surface).padding(horizontal = 20.dp, vertical = 8.dp), style = Type.small)
             }
         } }) {
@@ -144,12 +155,16 @@ fun RobotScreen(robot: Robot, link: Link, onBack: () -> Unit, onSettings: () -> 
 private fun Robot.kinds() = What.entries.filter {
     when (it) {
         What.Rooms -> can(Capability.Rooms); What.Zones -> can(Capability.Zones)
-        What.Housekeeper -> can(Capability.Housekeeper); What.Home -> true
+        What.Housekeeper -> can(Capability.Housekeeper); What.Home -> true; What.Scenario -> scenarios().isNotEmpty()
     }
 }
 
+/** Those for the map in use. */
+private fun Robot.scenarios() = if (!can(Capability.SavedScenarios)) emptyList() else state.scenarios.filter { s -> s.mapId == null || state.maps.none { it.active } || state.maps.any { it.active && it.id == s.mapId } }
+private fun Setup.scene(robot: Robot) = robot.scenarios().firstOrNull { it.id == scenario }
+
 /** With no room picked the whole home is meant, so there is always something to start. */
-fun Setup.current(robot: Robot) = if (what !in robot.kinds() || what == What.Rooms && rooms.isEmpty() || what == What.Zones && zones.isEmpty()) What.Home else what
+fun Setup.current(robot: Robot) = if (what !in robot.kinds() || what == What.Rooms && rooms.isEmpty() || what == What.Zones && zones.isEmpty() || what == What.Scenario && scene(robot) == null) What.Home else what
 
 /** Whole-home passes need a separate setting that the 920 doesn't have. */
 private fun Setup.canRepeat(robot: Robot) = robot.can(Capability.RoomPasses) && current(robot).let { it == What.Rooms || it == What.Zones || it == What.Home && robot.can(Capability.CleanCount) }
@@ -162,15 +177,17 @@ fun Setup.plan(robot: Robot) = CleanPlan(
         What.Zones -> Selection.Zones(zones.map { it.zone() })
         What.Home -> Selection.WholeHome
         What.Housekeeper -> Selection.Housekeeper
+        What.Scenario -> Selection.Saved(scene(robot)!!)
     },
-    // Housekeeper picks suction, water and passes itself.
-    workMode = mode.takeIf { current(robot) != What.Housekeeper },
-    suction = suction.takeIf { current(robot) != What.Housekeeper },
-    water = water.takeIf { current(robot) != What.Housekeeper },
+    // Housekeeper and scenarios bring their own suction, water and passes.
+    workMode = mode.takeUnless { ready(robot) },
+    suction = suction.takeUnless { ready(robot) },
+    water = water.takeUnless { ready(robot) },
     passes = if (canRepeat(robot)) passes else 1,
-    edgeDeepClean = if (robot.can(Capability.EdgeDeepClean)) edges ?: robot.state.settings.edgeDeepClean else null,
-    depth = depth.takeIf { current(robot) != What.Housekeeper },
+    edgeDeepClean = if (robot.can(Capability.EdgeDeepClean) && current(robot) != What.Scenario) edges ?: robot.state.settings.edgeDeepClean else null,
+    depth = depth.takeUnless { ready(robot) },
 )
+private fun Setup.ready(robot: Robot) = current(robot).let { it == What.Housekeeper || it == What.Scenario }
 
 @Composable
 private fun MapMenu(robot: Robot, onTool: (Tool) -> Unit, onRelocate: () -> Unit) = Box {
@@ -233,25 +250,26 @@ private fun Prepare(robot: Robot, setup: Setup, busy: Boolean, word: Word?, onWo
     val rooms = robot.map?.rooms.orEmpty()
     val target = when (what) {
         What.Rooms -> if (setup.rooms.size == 1) rooms.firstOrNull { it.id == setup.rooms[0] }?.name ?: "1 room" else "${setup.rooms.size} rooms"
-        What.Zones -> "this zone"
+        What.Zones -> if (setup.zones.size == 1) "this zone" else "${setup.zones.size} zones"
         What.Home -> "whole home"
         What.Housekeeper -> "Housekeeper"
+        What.Scenario -> setup.scene(robot)!!.name
     }
     Column(Modifier.onSizeChanged { tall = it.height }) {
         FlowRow(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            val auto = what == What.Housekeeper
+            val auto = what == What.Housekeeper || what == What.Scenario
             if (!auto && robot.can(Capability.WorkMode) && robot.modes.size > 1 && mode != null) Term(mode.label(), "Mode") { onWord(Word.Mode) }
             if (robot.kinds().size > 1) Term(target, "What to clean") { onWord(Word.Target) }
             if (!auto && robot.depths.size > 1 && depth != null) Term("${depth.label().lowercase()} clean", "How thorough") { onWord(Word.Depth) }
             if (!auto && robot.can(Capability.Suction) && robot.suctions.size > 1 && mode != WorkMode.Mop && suction != null) Term("${suction.label().lowercase()} suction", "Suction") { onWord(Word.Suction) }
             if (!auto && robot.can(Capability.Water) && robot.waters.size > 1 && mode != WorkMode.Vacuum && water != null) Term("${water.label().lowercase()} water", "Water") { onWord(Word.Water) }
             if (setup.canRepeat(robot)) Term(if (setup.passes == 1) "once" else "twice", "Passes") { setup.passes = 3 - setup.passes }
-            if (robot.can(Capability.EdgeDeepClean)) {
+            if (robot.can(Capability.EdgeDeepClean) && what != What.Scenario) {
                 val on = setup.edges ?: now.edgeDeepClean ?: false
                 Term(if (on) "with edges" else "no edges", "edge deep clean", on) { setup.edges = !on }
             }
         }
-        val label = when (what) { What.Home -> "Clean whole home"; What.Housekeeper -> "Start Housekeeper"; else -> "Clean $target" }
+        val label = when (what) { What.Home -> "Clean whole home"; What.Housekeeper, What.Scenario -> "Start $target"; else -> "Clean $target" }
         MainButton(label, Modifier.fillMaxWidth(), robot.state.reach != Reach.Offline && !robot.isSilent, busy, onStart)
     }
 }
@@ -273,32 +291,35 @@ private fun Target(robot: Robot, setup: Setup, modifier: Modifier, onDone: () ->
     val mine = all[robot.id.did].orEmpty().filter { it.map == null || it.map == robot.map?.id }
     val now = robot.state.settings
     Column(modifier, Arrangement.spacedBy(8.dp, Alignment.Bottom)) {
-        if (robot.can(Capability.Rooms)) Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+        val scenes = robot.scenarios(); val drawn = setup.current(robot).let { it == What.Rooms || it == What.Zones }
+        if (robot.can(Capability.Rooms) || scenes.isNotEmpty() || mine.isNotEmpty() || drawn) Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+            scenes.forEach { s -> Choice(s.name, setup.current(robot) == What.Scenario && setup.scenario == s.id, Modifier.height(50.dp)) { setup.scenario = s.id; setup.what = What.Scenario; onDone() } }
             mine.forEach { clean ->
                 Row(Modifier.height(50.dp), verticalAlignment = Alignment.CenterVertically) {
                     Choice(clean.name, false, Modifier.fillMaxHeight(), role = Role.Button) {
                         val known = robot.map?.rooms.orEmpty().map { it.id }
-                        setup.what = What.Rooms; setup.rooms = clean.rooms.filter { it in known }
+                        setup.what = if (clean.zones.isEmpty()) What.Rooms else What.Zones; setup.rooms = clean.rooms.filter { it in known }
+                        if (clean.zones.isNotEmpty()) { setup.zones = clean.zones; setup.zone = 0 }
                         setup.mode = clean.mode; setup.suction = clean.suction; setup.water = clean.water; setup.passes = clean.passes; setup.edges = clean.edges; setup.depth = clean.depth
                         onDone()
                     }
                     IconButton({ saved.remove(robot.id, clean.name) }) { Icon(painterResource(R.drawable.ic_close), "Delete ${clean.name}", Modifier.size(18.dp), tint = Ink.muted) }
                 }
             }
-            if (setup.current(robot) == What.Rooms) TextButton({ naming = true }) { Text("Save this clean", style = Type.heading.copy(color = Ink.main)) }
-            else if (mine.isEmpty()) Text("Tap rooms on the map, or choose:", style = Type.small)
+            if (drawn) TextButton({ naming = true }) { Text("Save this clean", style = Type.heading.copy(color = Ink.main)) }
+            else if (mine.isEmpty() && scenes.isEmpty()) Text("Tap rooms on the map, or choose:", style = Type.small)
         }
         // Rooms are chosen on the map itself, so this only has to offer the rest.
-        Bars(robot.kinds().filter { it != What.Rooms }, setup.current(robot), { it.label }, false, Modifier.height(80.dp)) { kind ->
+        Bars(robot.kinds().filter { it != What.Rooms && it != What.Scenario }, setup.current(robot), { it.label }, false, Modifier.height(80.dp)) { kind ->
             setup.what = kind
-            if (kind == What.Zones && setup.zones.isEmpty()) robot.map?.let { setup.zones = listOf(it.startBox()) }
+            if (kind == What.Zones && setup.zones.isEmpty()) robot.map?.let { setup.zones = listOf(it.startBox()); setup.zone = 0 }
             if (kind == What.Home) setup.rooms = emptyList()
             onDone()
         }
     }
     if (naming) NameDialog("Save this clean", "", { naming = false }) { name ->
         val p = setup.plan(robot)
-        saved.put(robot.id, SavedClean(name, setup.rooms, p.suction ?: now.suction, p.water ?: now.water, p.workMode ?: now.workMode, p.passes, p.edgeDeepClean, robot.map?.id, (p.depth ?: now.depth).takeIf { robot.depths.size > 1 }))
+        saved.put(robot.id, SavedClean(name, if (setup.current(robot) == What.Rooms) setup.rooms else emptyList(), p.suction ?: now.suction, p.water ?: now.water, p.workMode ?: now.workMode, p.passes, p.edgeDeepClean, robot.map?.id, (p.depth ?: now.depth).takeIf { robot.depths.size > 1 }, if (setup.current(robot) == What.Zones) setup.zones else emptyList()))
         naming = false; onDone()
     }
 }
@@ -308,6 +329,14 @@ fun FloorMap.startBox(): Draft {
     val points = rooms.flatMap { it.outline }
     val half = if (points.isEmpty()) 700f else (points.maxOf { it.x } - points.minOf { it.x }).coerceIn(4000f, 14000f) / 8
     return Draft(startPoint(-half, half), startPoint(half, -half))
+}
+
+/** In the largest room without a zone yet, so a new one never lands on top of another. */
+private fun FloorMap.nextZone(have: List<Draft>): Draft {
+    val room = rooms.filter { r -> have.none { r.contains(Point((it.a.x + it.b.x) / 2, (it.a.y + it.b.y) / 2)) } }.maxByOrNull { r -> (r.outline.maxOf { it.x } - r.outline.minOf { it.x }) * (r.outline.maxOf { it.y } - r.outline.minOf { it.y }) }
+        ?: return have.last().run { copy(a = Point(a.x + 400, a.y - 400), b = Point(b.x + 400, b.y - 400)) }
+    val at = room.middle(); val half = minOf(room.outline.maxOf { it.x } - room.outline.minOf { it.x }, room.outline.maxOf { it.y } - room.outline.minOf { it.y }) * .3f
+    return Draft(Point(at.x - half, at.y + half), Point(at.x + half, at.y - half))
 }
 
 fun FloorMap.startPoint(dx: Float, dy: Float): Point {
@@ -378,6 +407,7 @@ private fun RoomEditor(robot: Robot, map: FloorMap, onClose: () -> Unit) {
     var chosen by remember { mutableStateOf(emptyList<Int>()) }
     var cut by remember { mutableStateOf<Draft?>(null) }
     var naming by remember { mutableStateOf(false) }
+    var caring by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val rooms = map.rooms.filter { it.id in chosen }
@@ -402,15 +432,15 @@ private fun RoomEditor(robot: Robot, map: FloorMap, onClose: () -> Unit) {
                     MainButton("Split room", Modifier.fillMaxWidth(), rooms.size == 1, busy) { send(Change.SplitRoom(rooms[0].id, line.a, line.b)) }
                     QuietButton("Cancel", Modifier.fillMaxWidth(), !busy) { cut = null }
                 }
-                rooms.isEmpty() -> Text("Tap one room to rename or split it, or neighbouring rooms to merge them.", style = Type.small)
-                rooms.size == 1 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rooms.isEmpty() -> Text(if (robot.can(Capability.RoomCare)) "Tap one room to rename it, split it or choose how it's cleaned, or neighbouring rooms to merge them." else "Tap one room to rename or split it, or neighbouring rooms to merge them.", style = Type.small)
+                rooms.size == 1 -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { if (rooms[0].care != null) QuietButton("Cleaning settings", Modifier.fillMaxWidth(), !busy) { caring = true }; Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     QuietButton("Rename ${rooms[0].name}", Modifier.weight(1.6f), !busy) { naming = true }
                     QuietButton("Split", Modifier.weight(1f), !busy) {
                         val o = rooms[0].outline
                         val l = o.minOf { it.x }; val r = o.maxOf { it.x }; val b = o.minOf { it.y }; val t = o.maxOf { it.y }
                         cut = if (r - l > t - b) Draft(Point((l + r) / 2, t + 100), Point((l + r) / 2, b - 100), true) else Draft(Point(l - 100, (t + b) / 2), Point(r + 100, (t + b) / 2), true)
                     }
-                }
+                } }
                 else -> {
                     Text(rooms.joinToString(" and ") { it.name } + " will become one room.", style = Type.small)
                     MainButton("Merge ${rooms.size} rooms", Modifier.fillMaxWidth(), busy = busy) { send(Change.MergeRooms(chosen)) }
@@ -420,7 +450,34 @@ private fun RoomEditor(robot: Robot, map: FloorMap, onClose: () -> Unit) {
             problem?.let { Problem(it) }
         } }
     }
+    val one = rooms.singleOrNull(); val care = one?.care
+    if (caring && one != null && care != null) RoomCareDialog(robot, one, care, { caring = false }) { new ->
+        caring = false; busy = true; problem = null
+        scope.launch {
+            val steps = listOfNotNull(Change.SetRoomCare(one.id, new).takeIf { new != care }, Change.SetRoomPreferences(true).takeIf { robot.can(Capability.RoomPreferences) && robot.state.settings.roomPreferences == false })
+            for (step in steps) { val r = service.change(robot.id, step); if (r is Outcome.Failed) { problem = r.explain(); break } }
+            if (problem == null) chosen = emptyList()
+            busy = false
+        }
+    }
     if (naming) NameDialog("Rename room", rooms.firstOrNull()?.name.orEmpty(), { naming = false }) { name -> naming = false; rooms.firstOrNull()?.let { send(Change.RenameRoom(it.id, name)) } }
+}
+
+/** Suction, water and passes for one room. */
+@Composable
+private fun RoomCareDialog(robot: Robot, room: RoomArea, start: RoomCare, onClose: () -> Unit, onSave: (RoomCare) -> Unit) {
+    var care by remember { mutableStateOf(start) }
+    AlertDialog(
+        onClose, title = { Text(room.name, style = Type.title) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(14.dp)) {
+            Picker("Suction", robot.suctions, care.suction, { it.label() }) { care = care.copy(suction = it) }
+            Picker("Water", robot.waters, care.water, { it.label() }) { care = care.copy(water = it) }
+            Picker("Passes", listOf(1, 2), care.passes, { if (it == 1) "Once" else "Twice" }) { care = care.copy(passes = it) }
+            if (robot.state.settings.roomPreferences == false) Text("These apply when \"Use each room's own settings\" is on. Saving turns it on.", style = Type.small)
+        } },
+        dismissButton = { TextButton(onClose) { Text("Cancel") } },
+        confirmButton = { TextButton({ onSave(care) }) { Text("Save") } },
+    )
 }
 
 private fun Boundary.near(p: Point): Boolean {

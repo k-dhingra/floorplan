@@ -29,7 +29,8 @@ private val probes = listOf(
     Read("getCarpertPressure", null, Capability.CarpetBoost), Read("getTrueDetect", null, Capability.ObstacleDetection),
     Read("getChildLock", null, Capability.ChildLock), Read("getVolume", null, Capability.Volume),
     Read("getVoiceSimple", null, Capability.VoiceReports), Read("getVoiceAssistantState", null, Capability.VoiceAssistant),
-    Read("getBlock", null, Capability.DoNotDisturb), Read("getOta", null, Capability.AutoUpdate), Read("getAutoEmpty", null, Capability.AutoEmpty),
+    Read("getBlock", null, Capability.DoNotDisturb), Read("getOta", null, Capability.AutoUpdate, Capability.UpdateFirmware), Read("getVoice", null, Capability.VoicePacks), Read("getAutoEmpty", null, Capability.AutoEmpty),
+    Read("getCarpetInfo", null, Capability.CarpetCare), Read("getQuickCommand", obj("type" to "1,2"), Capability.SavedScenarios),
     Read("getWashInfo", null, Capability.WashInterval), Read("getDryingDuration", null, Capability.DryingDuration),
     Read("getMultiMapState", null, Capability.MultiMap), Read("getSched", null, Capability.Schedules), Read("getTotalStats", null, Capability.Totals), Read("getNetInfo", null, Capability.Network),
     Read("getLifeSpan", element(listOf("brush", "sideBrush", "heap")), Capability.Consumables),
@@ -235,6 +236,7 @@ class EcovacsService(
                 if (ask) units.values.forEach(::readAll)
                 else if (live?.connected != true) units.values.forEach { u -> if (u.numbered) { readStatus(u); if (u.isOut) readNumberedMap(u) } else { stateReads.forEach { ask(u, it) }; if (u.isOut) ask(u, position) } }
                 else units.values.filter { it.state.reach == Reach.Offline }.forEach { if (it.numbered) readStatus(it) else ask(it, stateReads[0]) }
+                if (!ask) units.values.filter { it.updating && it.state.reach != Reach.Offline }.forEach { u -> ask(u, probes.first { it.name == "getOta" }) }
                 // A map that didn't arrive is asked for again without anyone having to do anything.
                 units.values.filter { it.asked && it.state.mapUnread != null && it.state.reach == Reach.Online && it.reading?.isActive != true }
                     .forEach { u -> u.reading = scope.launch { if (u.numbered) readNumberedMap(u) else readMap(u) } }
@@ -351,6 +353,7 @@ class EcovacsService(
 
     private val position = Read("getPos", element(listOf("chargePos", "deebotPos")))
     private val RobotUnit.isOut get() = cleaning != null && cleaning != Activity.Idle
+    private val RobotUnit.updating get() = state.update?.stage.let { it == Update.Stage.Downloading || it == Update.Stage.Installing }
     private val RobotUnit.isMapping get() = kind == QUICK_MAP && (cleaning == Activity.Cleaning || cleaning == Activity.Paused)
 
     private fun readAll(u: RobotUnit) {
@@ -369,6 +372,8 @@ class EcovacsService(
             // Known for the family, not for each model, so tryKind checks that they start.
             if (u.device.clazz in n20s) u.has += setOf(Capability.Housekeeper, Capability.QuickMap) - u.refused
             if (u.device.clazz == T20) u.has += setOf(Capability.QuickMap) - u.refused
+            // The official app joins several zones for the T9 and later. Its code for the 920's generation takes one.
+            if (u.v2 || u.device.clazz == T20) u.has += Capability.SeveralZones
             // A station that only empties the bin also reports a state, so washing and drying need their own proof.
             if (Capability.WashInterval in u.has || Capability.DryingDuration in u.has) u.has += setOf(Capability.WashMop, Capability.DryMop)
             u.has += setOf(Capability.Locate, Capability.History, Capability.Relocate, Capability.RoomPasses, Capability.EditRooms, Capability.SwitchMap)
@@ -551,7 +556,8 @@ class EcovacsService(
                 when (d.text("type")) {
                     "ar" -> {
                         val name = d.text("name")?.trim()?.ifEmpty { null } ?: roomNames.getOrNull(d.num("subtype") ?: d.num("subType") ?: 0) ?: "Room ${sub + 1}"
-                        u.map.rooms[sub] = RoomArea(sub, name, shape); u.has += Capability.Rooms
+                        val care = care(d.text("cleanset")); if (care != null) u.has += Capability.RoomCare
+                        u.map.rooms[sub] = RoomArea(sub, name, shape, care); u.has += Capability.Rooms
                     }
                     "vw" -> u.map.boundary(Boundary(sub, BoundaryKind.NoGo, shape))
                     "mw" -> u.map.boundary(Boundary(sub, BoundaryKind.NoMop, shape))
@@ -570,6 +576,7 @@ class EcovacsService(
     private fun apply(u: RobotUnit, name: String, data: JsonElement) {
         val topic = name.replaceFirst(Regex("^(get|on|off|report)"), "").removeSuffix("_V2")
         if (topic == "LifeSpan") { parts(u, data as? JsonArray ?: return); return }
+        if (topic == "QuickCommand") { scenarios(u, data); return }
         if (topic == "Sched") { schedules(u, data); return }
         if (topic == "Error") {
             val codes = (data as? JsonObject)?.get("code") as? JsonArray ?: return
@@ -622,10 +629,21 @@ class EcovacsService(
             "VoiceSimple" -> settings(set.copy(voiceReports = d.on("on")))
             "Volume" -> settings(set.copy(volume = d.num("volume"), volumeMax = d.num("total")))
             "AutoEmpty" -> settings(set.copy(autoEmpty = d.on("enable")))
-            "WashInfo" -> settings(set.copy(washIntervalMinutes = d.num("interval")))
+            "WashInfo" -> {
+                // Only the T20 family is known to mean hot water by this.
+                val hot = d.on("mode").takeIf { u.device.clazz == T20 }
+                if (hot != null) u.has += Capability.HotWash
+                settings(set.copy(washIntervalMinutes = d.num("interval") ?: set.washIntervalMinutes, hotWash = hot ?: set.hotWash))
+            }
+            "CarpetInfo" -> settings(set.copy(carpet = Carpet.entries.getOrNull(d.num("mode") ?: -1)))
+            "Voice" -> u.state = s.copy(voice = voice(d, s.voice))
             "DryingDuration" -> settings(set.copy(dryingHours = d.num("duration")?.let { if (it >= 60) it / 60 else it })).also { minutes[u.device.did] = (d.num("duration") ?: 0) >= 60 }
             "Block" -> settings(set.copy(doNotDisturb = d.on("enable")?.let { QuietHours(it, d.text("start") ?: "22:00", d.text("end") ?: "07:00") }))
-            "Ota" -> { settings(set.copy(autoUpdate = d.on("autoSwitch"))); (d.text("cver") ?: d.text("ver"))?.let { u.state = u.state.copy(firmware = it) } }
+            "Ota" -> {
+                val update = update(d)
+                settings(set.copy(autoUpdate = d.on("autoSwitch") ?: set.autoUpdate))
+                u.state = u.state.copy(update = update, firmware = d.text("cver") ?: d.text("ver")?.takeIf { update == null || update.stage == Update.Stage.Done } ?: u.state.firmware)
+            }
             "NetInfo" -> u.state = s.copy(network = Network(d.text("ip"), d.text("ssid"), d.num("rssi")))
             "Pos" -> {
                 pose(d["chargePos"])?.let { u.map.dock = it }
@@ -669,6 +687,31 @@ class EcovacsService(
         u.state = u.state.copy(consumables = (u.state.consumables.filter { old -> fresh.none { it.part == old.part } } + fresh).sortedBy { it.part })
     }
 
+    /** Patrols are listed too, as type 2, but none of these robots has the camera for them. */
+    private fun scenarios(u: RobotUnit, data: JsonElement) {
+        val d = (data as? JsonArray)?.firstOrNull() ?: data
+        u.state = u.state.copy(scenarios = ((d as? JsonObject)?.get("array") as? JsonArray).orEmpty().filter { it.num("type") != 2 }.mapNotNull { e ->
+            val id = e.text("qcid")?.ifEmpty { null } ?: return@mapNotNull null
+            Scenario(id, e.text("name")?.ifBlank { null } ?: "Scenario $id", (e.text("mid") ?: d.text("mid"))?.takeIf { it.isNotEmpty() && it != "0" })
+        })
+    }
+
+    /** Progress is told without repeating which voice is in use. */
+    private fun voice(d: JsonObject, was: Voice?): Voice {
+        val e = (d["downloads"] as? JsonArray)?.firstOrNull()
+        val stage = when (e.text("status")) { "dl" -> Download.Stage.Running; "dld" -> Download.Stage.Done; "error" -> Download.Stage.Failed; else -> null }
+        return Voice(d.text("vid") ?: was?.id, d.text("type") ?: was?.language, d.on("enable") ?: was?.on ?: true, stage?.let { Download(e.text("vid"), it, e.num("progress")) })
+    }
+
+    private fun update(d: JsonObject): Update? = when (d.text("status")?.lowercase()) {
+        // The official app takes a full download as the start of installing.
+        "downloading" -> if ((d.num("progress") ?: 0) >= 100) Update(Update.Stage.Installing, null) else Update(Update.Stage.Downloading, d.num("progress"))
+        "upgrading" -> Update(Update.Stage.Installing, null)
+        "done" -> if ((d.num("result") ?: 0) == 0) Update(Update.Stage.Done, null) else Update(Update.Stage.Failed, null)
+        "failed" -> Update(Update.Stage.Failed, null)
+        else -> null
+    }
+
     private fun schedules(u: RobotUnit, data: JsonElement) {
         val list = data as? JsonArray ?: (data as? JsonObject)?.let { it["schedules"] ?: it["list"] } as? JsonArray ?: return
         u.rawSchedules.clear()
@@ -708,6 +751,7 @@ class EcovacsService(
     override suspend fun clean(robot: RobotId, plan: CleanPlan): Outcome = with(robot) { u ->
         if (u.numbered) return@with cleanNumbered(u, plan)
         val have = u.state.settings
+        if (plan.selection is Selection.Zones && plan.selection.zones.size > 1 && Capability.SeveralZones !in u.has) return@with unsupported
         val zones = (plan.selection as? Selection.Zones)?.zones
         val steps = listOfNotNull(
             plan.workMode?.takeIf { it != have.workMode }?.let(Change::SetWorkMode),
@@ -723,12 +767,16 @@ class EcovacsService(
             Selection.WholeHome -> if (u.v2) send(u, "clean_V2", v2("start", "auto")) else send(u, "clean", obj("act" to "start", "type" to "auto"))
             Selection.Housekeeper -> if (u.device.clazz == T20) send(u, "clean_V2", v2("start", "entrust")) else if (Capability.Housekeeper in u.has) tryKind(u, "entrust", Capability.Housekeeper, "Housekeeper", v2("start", "entrust")) else unsupported
             is Selection.Rooms -> if (u.v2) send(u, "clean_V2", v2("start", "spotArea", obj("value" to what.ids.joinToString(","), "count" to plan.passes))) else send(u, "clean", obj("act" to "start", "type" to "spotArea", "content" to what.ids.joinToString(","), "count" to plan.passes))
-            // Several zones in one command is not documented for these models, so only one is accepted.
-            is Selection.Zones -> if (zones!!.size != 1) unsupported else zones[0].run {
-                if (u.v2) send(u, "clean_V2", v2("start", "customArea", obj("value" to listOf(left, top, right, bottom).joinToString(",") { it.roundToInt().toString() }, "count" to plan.passes)))
-                else send(u, "clean", obj("act" to "start", "type" to "customArea", "content" to listOf(left, top, right, bottom).joinToString(",") { it.roundToInt().toString() }, "count" to plan.passes))
+            is Selection.Zones -> {
+                val corners = zones!!.map { z -> listOf(z.left, z.top, z.right, z.bottom).joinToString(",") { it.roundToInt().toString() } }
+                // Cleaned in this order. The official app also ends the last one with a semicolon.
+                val value = corners.singleOrNull() ?: corners.joinToString("") { "$it;" }
+                if (zones.isEmpty() || zones.size > 1 && Capability.SeveralZones !in u.has) unsupported
+                else if (u.v2) send(u, "clean_V2", v2("start", "customArea", obj("value" to value, "count" to plan.passes)))
+                else send(u, "clean", obj("act" to "start", "type" to "customArea", "content" to value, "count" to plan.passes))
             }
-            is Selection.Saved -> unsupported
+            // The number has to go as text: robots refuse it as a number.
+            is Selection.Saved -> if (Capability.SavedScenarios !in u.has) unsupported else send(u, "clean_V2", obj("act" to "start", "content" to obj("type" to "qcClean", "value" to what.scenario.id)))
         }
         if (result is Outcome.Done) ask(u, stateReads[1])
         result
@@ -769,6 +817,73 @@ class EcovacsService(
         return result
     }
 
+    /** Starts an update only from the dock with half a battery, which is what the official app tells people to have. */
+    private suspend fun updateFirmware(u: RobotUnit): Outcome {
+        fun no(why: String) = Outcome.Failed(Outcome.Reason.Rejected, why)
+        for (read in stateReads.take(3)) ask(u, read).let { if (it is Outcome.Failed) return it }
+        if (u.isOut || u.state.charging != true) return no("it has to be charging on its dock first.")
+        if ((u.state.battery ?: 0) < 50) return no("its battery is at ${u.state.battery ?: 0}%. It needs at least 50%.")
+        send(u, "ota", obj("act" to "start")).let { if (it is Outcome.Failed) return it }
+        val ota = probes.first { it.name == "getOta" }
+        // "Done" and "failed" may still be about the update before this one.
+        repeat(8) { ask(u, ota); if (u.updating) return Outcome.Done; delay(1_500) }
+        return no("the update didn't start.")
+    }
+
+    override suspend fun firmware(robot: RobotId): Result<Firmware> = fromEcovacs(robot) { u ->
+        val now = u.state.firmware ?: throw IOException("The robot hasn't said which version it has.")
+        val r = cloud!!.firmware(token(), u.device, now)
+        // -1 is how Ecovacs says there is nothing newer.
+        val new = r.text("version")?.takeIf { r.num("code") != -1 }
+        if (new == null && r.num("code") !in listOf(-1, 0)) throw IOException(r.text("error") ?: r.text("msg") ?: "Unexpected reply")
+        val notes = (r["fw0"] as? JsonObject).text("changeLog")?.let { runCatching { java.util.Base64.getMimeDecoder().decode(it).decodeToString().trim() }.getOrNull() }
+        Firmware(new?.takeIf { it != now }, notes?.ifEmpty { null })
+    }
+
+    // ---- voices ----
+
+    override suspend fun voiceLanguages(robot: RobotId): Result<List<VoiceLanguage>> = fromEcovacs(robot) { u ->
+        cloud!!.voiceLanguages(token(), u.device).mapNotNull { e -> e.text("voiceLang")?.let { VoiceLanguage(it, e.text("languageName")?.ifBlank { null } ?: it) } }
+    }
+
+    override suspend fun voices(robot: RobotId, language: String): Result<List<VoicePack>> = fromEcovacs(robot) { u ->
+        cloud!!.voices(token(), u.device, language).mapNotNull { e ->
+            VoicePack(e.text("id") ?: return@mapNotNull null, language, e.text("name")?.ifBlank { null } ?: "Voice", e.text("desc")?.ifBlank { null },
+                e.text("voiceUrl")?.ifBlank { null } ?: return@mapNotNull null, e.text("voiceMd5").orEmpty(), e.num("voiceSize") ?: 0, e.text("sampleVoiceUrl")?.ifBlank { null })
+        }
+    }
+
+    override suspend fun voiceSample(pack: VoicePack): ByteArray? = on {
+        val url = pack.sample ?: return@on null
+        try { cloud?.picture(token(), url) } catch (_: IOException) { null } catch (_: LoginRefused) { null }
+    }
+
+    /** The robot downloads it by itself, so leaving this screen doesn't stop it. */
+    private suspend fun useVoice(u: RobotUnit, pack: VoicePack): Outcome {
+        fun no(why: String) = Outcome.Failed(Outcome.Reason.Rejected, why)
+        val read = probes.first { it.name == "getVoice" }
+        send(u, "setVoice", obj("enable" to if (u.state.voice?.on != false) 1 else 0, "md5" to pack.md5, "size" to pack.bytes.toString(), "type" to pack.language, "url" to pack.url, "vid" to pack.id))
+            .let { if (it is Outcome.Failed) return it }
+        var begun = false
+        for (attempt in 0 until 120) {
+            ask(u, read)
+            val v = u.state.voice; val d = v?.download?.takeIf { it.voiceId == null || it.voiceId == pack.id }
+            if (d?.stage == Download.Stage.Running) begun = true
+            if (d?.stage == Download.Stage.Failed) return no("the voice didn't download.")
+            // It may name the new voice a moment before it starts to fetch it.
+            if (v?.id == pack.id && d?.stage != Download.Stage.Running && (begun || d?.stage == Download.Stage.Done || attempt >= 3)) return Outcome.Done
+            if (!begun && attempt >= 10) return no("it kept its previous voice.")
+            delay(1_500)
+        }
+        return no("the voice is still downloading. Check again later.")
+    }
+
+    /** For questions Ecovacs answers rather than the robot. */
+    private suspend fun <T> fromEcovacs(robot: RobotId, ask: suspend (RobotUnit) -> T): Result<T> = on {
+        val u = units[robot.did] ?: return@on Result.failure(IOException("Unknown robot"))
+        try { Result.success(ask(u)) } catch (e: IOException) { Result.failure(e) } catch (e: LoginRefused) { Result.failure(e) }
+    }
+
     /** Changes the list of saved maps and waits until the robot reports it changed. */
     private suspend fun savedMaps(u: RobotUnit, name: String, args: JsonObject, confirmed: (List<SavedMap>) -> Boolean): Outcome {
         send(u, name, args).let { if (it is Outcome.Failed) return it }
@@ -792,9 +907,10 @@ class EcovacsService(
             Action.WashMop, Action.StopWashMop -> Capability.WashMop
             Action.DryMop, Action.StopDryMop -> Capability.DryMop
             Action.QuickMap -> Capability.QuickMap
+            Action.UpdateFirmware -> Capability.UpdateFirmware
             else -> null
         }
-        val station = needs != null && action != Action.QuickMap
+        val station = needs != null && action != Action.QuickMap && action != Action.UpdateFirmware
         if (needs != null && needs !in u.has) return@with unsupported
         val result = when (action) {
             Action.Pause -> clean("pause").let { send(u, it.first, it.second) }
@@ -804,6 +920,7 @@ class EcovacsService(
             Action.Locate -> send(u, "playSound", obj("count" to 1, "sid" to 30))
             Action.Relocate -> send(u, "setRelocationState", obj("mode" to "manu"))
             Action.QuickMap -> quickMap(u)
+            Action.UpdateFirmware -> return@with updateFirmware(u)
             Action.EmptyDustbin -> send(u, "stationAction", obj("act" to 1, "type" to 1))
             Action.DryMop -> send(u, "stationAction", obj("act" to 1, "type" to 2))
             Action.StopDryMop -> send(u, "stationAction", obj("act" to 4, "type" to 2))
@@ -1051,6 +1168,13 @@ class EcovacsService(
             is Change.SetAutoUpdate -> set(u, "Ota", obj("autoSwitch" to if (change.on) 1 else 0)) { it.autoUpdate == change.on }
             is Change.SetVolume -> set(u, "Volume", obj("volume" to change.v)) { it.volume == change.v }
             is Change.SetAutoEmpty -> set(u, "AutoEmpty", flag(change.on)) { it.autoEmpty == change.on }
+            is Change.SetCarpet -> set(u, "CarpetInfo", obj("mode" to change.v.ordinal)) { it.carpet == change.v }
+            is Change.SetHotWash -> if (Capability.HotWash !in u.has) unsupported else set(u, "WashInfo", obj("mode" to if (change.on) 1 else 0)) { it.hotWash == change.on }
+            is Change.UseVoice -> useVoice(u, change.pack)
+            is Change.SetRoomCare -> change.care.let { c ->
+                val value = "${c.passes},${suctions.entries.first { it.value == c.suction }.key},${c.water.ordinal + 1}"
+                rooms(u, { map -> listOf("setMapSet_V2" to obj("mid" to map, "subsets" to listOf(obj("act" to "mod", "cleanset" to value, "mssid" to change.id.toString(), "type" to "ar")))) }) { u.map.rooms[change.id]?.care == c }
+            }
             is Change.SetWashInterval -> set(u, "WashInfo", obj("interval" to change.minutes)) { it.washIntervalMinutes == change.minutes }
             is Change.SetDryingHours -> set(u, "DryingDuration", obj("duration" to if (minutes[u.device.did] == true) change.hours * 60 else change.hours)) { it.dryingHours == change.hours }
             is Change.SetDoNotDisturb -> set(u, "Block", obj("enable" to if (change.v.enabled) 1 else 0, "start" to change.v.start, "end" to change.v.end)) { it.doNotDisturb == change.v }
@@ -1209,6 +1333,10 @@ private val depths = mapOf(0 to Depth.Standard, 1 to Depth.Deep, 2 to Depth.Quic
 private val suctions = mapOf(1000 to Suction.Quiet, 0 to Suction.Standard, 1 to Suction.Max, 2 to Suction.MaxPlus)
 private val partNames = mapOf(Part.MainBrush to "brush", Part.SideBrush to "sideBrush", Part.Filter to "heap", Part.MopPads to "roundMop", Part.DustBag to "dustBag", Part.UnitCare to "unitCare")
 private val roomNames = listOf(null, "Living room", "Dining room", "Bedroom", "Study", "Kitchen", "Bathroom", "Laundry", "Lounge", "Storeroom", "Kids room", "Sunroom", "Corridor", "Balcony", "Gym")
+/** "passes,suction,water", numbered as in the settings for the whole home. */
+internal fun care(text: String?): RoomCare? = text?.split(',')?.map { it.trim().toIntOrNull() }?.takeIf { it.size == 3 }?.let { (count, speed, amount) ->
+    RoomCare(count?.takeIf { it in 1..2 } ?: return null, suctions[speed] ?: return null, Water.entries.getOrNull((amount ?: 0) - 1) ?: return null)
+}
 private val BoundaryKind.wire get() = if (this == BoundaryKind.NoGo) "vw" else "mw"
 private fun v2(act: String, type: String, content: JsonObject = obj("count" to 1, "donotClean" to "")) =
     obj("act" to act, "content" to JsonObject(content + ("type" to JsonPrimitive(type))), "mode" to "", "router" to "plan")

@@ -30,5 +30,5 @@ internal fun missingFrom(clazz: String): Set<Capability> {
     val pads = setOf(Capability.WashMop, Capability.DryMop, Capability.DryingDuration, Capability.WashInterval)
     val station = when (stations[clazz]) { "none" -> empties + pads; "empty" -> pads; "pads" -> empties; else -> emptySet() }
     // One fixed mop pad, no obstacle sensor, and voice control only through Alexa or Google.
-    return if (clazz in n20s) station + setOf(Capability.EdgeDeepClean, Capability.WorkMode, Capability.ObstacleDetection, Capability.VoiceAssistant) else station
+    return if (clazz in n20s) station + setOf(Capability.EdgeDeepClean, Capability.WorkMode, Capability.ObstacleDetection, Capability.VoiceAssistant, Capability.CarpetCare) else station
 }

@@ -33,12 +33,15 @@ class FloorplanApp : Application() {
         private set
     /** The profile on screen. */
     val service get() = profiles.now.value.current.service
+    lateinit var updater: AppUpdater
+        private set
     lateinit var savedCleans: SavedCleans
         private set
 
     override fun onCreate() {
         super.onCreate()
         savedCleans = SavedCleans(this)
+        updater = AppUpdater(this, scope)
         profiles = Profiles(this, ::endpoints, scope)
         val manager = getSystemService(ConnectivityManager::class.java)
         manager.registerNetworkCallback(

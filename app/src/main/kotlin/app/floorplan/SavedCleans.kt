@@ -7,6 +7,7 @@ import app.floorplan.core.RobotId
 import app.floorplan.core.Suction
 import app.floorplan.core.Water
 import app.floorplan.core.WorkMode
+import app.floorplan.core.Point
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,9 +18,11 @@ data class SavedClean(
     /** Room numbers only mean something on this map. Null for cleans saved before the app knew. */
     val map: String? = null,
     val depth: Depth? = null,
+    /** Drawn zones, in order, when it cleans those instead of rooms. */
+    val zones: List<Draft> = emptyList(),
 )
 
-/** Room selections with their options, kept on this phone. */
+/** Rooms or zones with their options, kept on this phone. */
 class SavedCleans(context: Context) {
     private val prefs = context.getSharedPreferences("cleans", Context.MODE_PRIVATE)
     val all = MutableStateFlow(prefs.all.mapValues { read(it.value as String) })
@@ -43,6 +46,7 @@ class SavedCleans(context: Context) {
         val json = JSONArray(list.map {
             JSONObject().put("name", it.name).put("rooms", JSONArray(it.rooms)).put("suction", it.suction?.name)
                 .put("water", it.water?.name).put("mode", it.mode?.name).put("passes", it.passes).put("edges", it.edges).put("map", it.map).put("depth", it.depth?.name)
+                .put("zones", JSONArray(it.zones.flatMap { z -> listOf(z.a.x, z.a.y, z.b.x, z.b.y) }.map(Float::toDouble)))
         })
         prefs.edit { putString(robot.did, json.toString()) }
         all.value = all.value + (robot.did to list)
@@ -60,6 +64,7 @@ class SavedCleans(context: Context) {
                 o.getInt("passes"), if (o.has("edges")) o.getBoolean("edges") else null,
                 o.optString("map").takeIf(String::isNotEmpty),
                 o.optString("depth").takeIf(String::isNotEmpty)?.let(Depth::valueOf),
+                o.optJSONArray("zones")?.let { z -> List(z.length()) { i -> z.getDouble(i).toFloat() }.chunked(4) { (ax, ay, bx, by) -> Draft(Point(ax, ay), Point(bx, by)) } }.orEmpty(),
             )
         }
     }

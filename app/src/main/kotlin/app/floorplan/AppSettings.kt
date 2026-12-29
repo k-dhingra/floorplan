@@ -47,6 +47,7 @@ fun AppSettings(onBack: () -> Unit, onReset: (() -> Unit)?) {
                 if (onReset != null) LinkRow("Reset password", onClick = onReset)
                 ActionRow("Sign out") { leaving = session.email }
             }
+            AppUpdateSection()
             Section("About") {
                 Text("Floorplan ${BuildConfig.VERSION_NAME}. Not affiliated with Ecovacs. Licensed under GPL-3, using work from deebot-client and ecovacs-deebot.js.", Modifier.padding(vertical = 8.dp), style = Type.small)
             }

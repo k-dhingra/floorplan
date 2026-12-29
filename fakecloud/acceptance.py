@@ -44,7 +44,7 @@ def edges(on):
     if is_on != on: tap_at(*n.middle); time.sleep(.4)
 def aim():
     """Touches the word that says what will be cleaned."""
-    n = next(x for x in screen() if (x.text in ROOMS or x.text in ("whole home", "this zone", "Housekeeper") or x.text.endswith((" rooms", "1 room"))))
+    n = next(x for x in screen() if (x.text in ROOMS or x.text in ("whole home", "this zone", "Housekeeper", "Weeknight") or x.text.endswith((" rooms", "1 room", " zones"))))
     tap_at(*n.middle); time.sleep(.5)
 def clear_rooms():
     if not find("whole home"): aim(); tap("Whole home"); wait("whole home", exact=True)
@@ -160,6 +160,34 @@ def cleans_a_zone_with_edges():
     c = last("clean"); assert c["type"] == "customArea", c
     l, t, r, b = map(int, c["content"].split(",")); assert r - l > 1000 and abs((r - l) - (t - b)) < 3, c  # moved, not resized
     assert state()["settings"]["BorderSpin"]["enable"] == 1; settle()
+
+@test
+def cleans_several_zones():
+    aim(); tap("Zone"); wait("Add a zone"); tap("Add a zone"); wait("Remove zone 2"); time.sleep(.5); shot("zones"); tap("Clean 2 zones"); wait("Pause")
+    c = last("clean"); assert c["type"] == "customArea" and c["content"].count(";") == 2, c; settle()
+    aim(); tap("Save this clean"); tap("Name", exact=True); type_in("Corners"); tap("Save", exact=True); clear_rooms(); launch(); aim(); tap("Corners"); wait("Clean 2 zones"); tap("Clean 2 zones"); wait("Pause"); assert last("clean")["content"] == c["content"], last("clean"); settle()
+    tap("Remove zone 1"); wait("Clean this zone"); assert not find("Remove zone", exact=False); aim(); tap("Delete Corners"); tap("Whole home")
+    pick("Ozmo 920"); aim(); tap("Zone"); wait("Clean this zone"); assert not find("Add a zone"); clear_rooms(); pick("T20 Omni")
+
+@test
+def starts_a_scenario_from_ecovacs_home():
+    aim(); wait("Weeknight"); shot("scenario"); w = words(); assert "Patrol" not in w and "Upstairs only" not in w, w
+    tap("Weeknight"); wait("Start Weeknight"); assert not find("with edges") and not find("once"); mark = time.time(); tap("Start Weeknight"); wait("Pause")
+    assert last("clean_V2") == {"act": "start", "content": {"type": "qcClean", "value": "5773"}}; assert not [e for e in sent(did=T20, since=mark) if e["name"].startswith("set")]; settle(); clear_rooms()
+
+@test
+def a_room_gets_its_own_settings():
+    tap("Map tools"); tap("Edit rooms"); wait("Tap one room"); room("Kitchen"); tap("Cleaning settings"); wait("Passes"); tap("Max+"); tap("Twice"); time.sleep(.4); shot("room-care"); tap("Save")
+    until(lambda: state()["care"].get("0") == "2,2,2", "not saved"); wait("Tap one room", 20); assert state()["settings"]["CleanPreference"]["enable"] == 1; back(); wait("Map tools")
+
+@test
+def carpets_hot_water_voice_and_firmware():
+    settings(); tap_at(*reach("Go around").middle); until(lambda: state()["settings"]["CarpetInfo"]["mode"] == 1, "carpet"); time.sleep(1)
+    tap_at(*reach("Wash pads with hot water").middle); until(lambda: state()["settings"]["WashInfo"]["mode"] == 0, "hot water"); time.sleep(1); shot("hot-wash")
+    tap_at(*reach("Robot's voice").middle); wait("Calm", 20); time.sleep(.5); shot("voices"); tap("Deutsch"); wait("Calm", 20); time.sleep(.5)
+    n = find("Calm"); tap_at(*min((x for x in screen() if x.text == "Use"), key=lambda x: abs(x.middle[1] - n.middle[1])).middle); wait("Downloading", 10); shot("voice-downloading"); until(lambda: state()["voice"]["vid"] == "v-calm", "voice"); wait("In use", 15); back()
+    tap_at(*reach("Firmware").middle); wait("Version 1.9.2 is available", 20); wait("Better obstacle avoidance", 5); shot("firmware"); assert not sent("ota")
+    tap("Install update"); wait("can't go back"); tap("Cancel"); assert not sent("ota"); tap("Install update"); tap("Install", exact=True); wait("Leave T20 Omni on its dock", 20); shot("firmware-running"); wait("This is the newest version", 60); assert state()["version"] == "1.9.2"; back(); back(); wait("Map tools")
 
 @test
 def cleans_whole_home_with_edges():

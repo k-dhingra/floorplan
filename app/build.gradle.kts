@@ -15,13 +15,15 @@ android {
         applicationId = "app.floorplan"
         minSdk = 28
         targetSdk = 37
-        versionCode = 15
-        versionName = "0.11.1"
+        versionCode = 17
+        versionName = "0.12.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }
     buildTypes {
         debug {
+            // -PnextVersion makes the build that the update test installs over the normal one.
+            if (providers.gradleProperty("nextVersion").isPresent) { defaultConfig.versionCode = 9999; defaultConfig.versionName = "99.0.0" }
             applicationIdSuffix = ".debug"
             buildConfigField("boolean", "FAKE_CLOUD", fakeCloud.toString())
             buildConfigField("String", "FAKE_HOST", "\"$fakeHost\"")
