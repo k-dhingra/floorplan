@@ -1,0 +1,1214 @@
+package app.floorplan.core
+
+import java.io.IOException
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.random.Random
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.*
+
+private const val T20 = "p1jij8"
+private const val QUICK_MAP = "quickBuilding"
+/** How far two accounts of the same clean may differ. */
+private const val SLACK = 180_000L
+
+/** A read command, its arguments, and what a good answer proves the robot can do. */
+private class Read(val name: String, val args: JsonElement? = null, vararg val proves: Capability)
+
+private val stateReads = listOf(Read("getBattery"), Read("getCleanInfo"), Read("getChargeState"), Read("getError"), Read("getStats"))
+private val probes = listOf(
+    Read("getStationState", null, Capability.EmptyDustbin),
+    Read("getSpeed", null, Capability.Suction), Read("getWaterInfo", null, Capability.Water), Read("getWorkMode", null, Capability.WorkMode),
+    Read("getCleanCount", null, Capability.CleanCount), Read("getBorderSpin", null, Capability.EdgeDeepClean), Read("getCustomAreaMode", null, Capability.CleanDepth),
+    Read("getCleanPreference", null, Capability.RoomPreferences), Read("getBreakPoint", null, Capability.ContinuousCleaning),
+    Read("getCarpertPressure", null, Capability.CarpetBoost), Read("getTrueDetect", null, Capability.ObstacleDetection),
+    Read("getChildLock", null, Capability.ChildLock), Read("getVolume", null, Capability.Volume),
+    Read("getVoiceSimple", null, Capability.VoiceReports), Read("getVoiceAssistantState", null, Capability.VoiceAssistant),
+    Read("getBlock", null, Capability.DoNotDisturb), Read("getOta", null, Capability.AutoUpdate), Read("getAutoEmpty", null, Capability.AutoEmpty),
+    Read("getWashInfo", null, Capability.WashInterval), Read("getDryingDuration", null, Capability.DryingDuration),
+    Read("getMultiMapState", null, Capability.MultiMap), Read("getSched", null, Capability.Schedules), Read("getTotalStats", null, Capability.Totals), Read("getNetInfo", null, Capability.Network),
+    Read("getLifeSpan", element(listOf("brush", "sideBrush", "heap")), Capability.Consumables),
+    Read("getLifeSpan", element(listOf("roundMop", "unitCare", "dustBag"))),
+)
+
+private const val LAST = "last"
+
+class EcovacsService(
+    private val store: CredentialStore,
+    private val endpoints: (country: String) -> Endpoints,
+    parent: CoroutineScope,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val cleans: CleanLog? = null,
+    /** The last good map of each robot, so a lost answer or a restart never leaves a blank screen. */
+    private val lastMaps: CleanLog? = null,
+) : RobotService {
+    /** Everything mutable below is touched only on this dispatcher. */
+    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[kotlinx.coroutines.Job]) + Dispatchers.Default.limitedParallelism(1))
+    private val http = Cloud.client()
+
+    override val session = MutableStateFlow<Session>(Session.Restoring)
+    override val link = MutableStateFlow<Link>(Link.Idle)
+    override val robots = MutableStateFlow<List<Robot>>(emptyList())
+
+    private var saved: SavedLogin? = null
+    private var cloud: Cloud? = null
+    private var portal: PortalLogin? = null
+    private var renewing: Deferred<PortalLogin>? = null
+    private var live: LiveUpdates? = null
+    private var loop: kotlinx.coroutines.Job? = null
+    @Volatile private var online = true
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var opened = false
+    private var pending: Triple<Cloud, String, String>? = null
+    private val units = LinkedHashMap<String, RobotUnit>()
+
+    /** What we know about one robot beyond its published snapshot. */
+    private inner class RobotUnit(var device: Device) {
+        val map = MapStore()
+        val missing = missingFrom(device.clazz)
+        val has: MutableSet<Capability> = object : HashSet<Capability>() { override fun add(element: Capability) = element !in missing && super.add(element) }
+        /** Definite "not supported" answers; timeouts are asked again later. */
+        val absent = mutableSetOf<Read>()
+        var state = RobotState()
+        var cleaning: Activity? = null
+        var station: Activity? = null
+        var reading: kotlinx.coroutines.Job? = null
+        var confirming: kotlinx.coroutines.Job? = null
+        val requests = HashMap<String, String>()
+        /** Schedules exactly as the robot sent them, so an edit keeps fields this app does not show. */
+        val rawSchedules = HashMap<String, JsonObject>()
+        /** Uses getSched_V2 and setSched_V2, which nest what to clean one level deeper. */
+        var newSchedules = false
+        /** The kind of clean the robot says it is doing. */
+        var kind: String? = null
+        /** Offered by model family, tried, and found missing. */
+        val refused = mutableSetOf<Capability>()
+        var roomSet = "0"
+        val model = modelInfo(device.clazz)
+        /** Speaks numbered topics. Known for some models, otherwise found out. */
+        var numbered = device.clazz in numberedModels || device.layout.contains("y30")
+        val seen = HashMap<String, JsonElement>()
+        var roomNames = emptyMap<Int, String>()
+        /** When the clean under way began. Null when it was already running. */
+        var began: Long? = null
+        /** Uses clean_V2 and getCleanInfo_V2. */
+        var v2 = model.v2
+        var asked = false
+        var kept: FloorMap? = null
+        /** The robot itself says it has no map. */
+        var noMap = false
+        var keeping: kotlinx.coroutines.Job? = null
+    }
+
+    // ---- account ----
+
+    override suspend fun start(): Unit = on {
+        val login = store.load()
+        if (login == null) { session.value = Session.SignedOut; return@on }
+        adopt(login, Cloud(endpoints(login.country), store.deviceId(), login.country, clock, http))
+    }
+
+    override suspend fun signIn(email: String, password: String, country: String): Outcome = on {
+        if (!online) return@on Outcome.Failed(Outcome.Reason.NoNetwork, "")
+        val target = Cloud(endpoints(country), store.deviceId(), country, clock, http)
+        login {
+            try {
+                finish(target, email, country, target.login(email, password))
+            } catch (_: NeedsDeviceCode) {
+                target.sendCode(email)
+                hangUp() // A profile signing in again must not report its old login as expired meanwhile.
+                pending = Triple(target, email, country)
+                session.value = Session.NeedsCode(email)
+            }
+        }
+    }
+
+    override suspend fun verify(code: String): Outcome = on {
+        val (target, email, country) = pending ?: return@on Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+        login { finish(target, email, country, target.verify(email, code)) }
+    }
+
+    override suspend fun resendCode(): Outcome = on {
+        val (target, email) = pending ?: return@on Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+        login { target.sendCode(email) }
+    }
+
+    /** A reset under way. The code works once, so the ticket it bought is kept in case the new password is refused. */
+    private class Reset(val cloud: Cloud, val email: String) { var code = ""; var ticket = "" }
+    private var reset: Reset? = null
+
+    override suspend fun sendResetCode(email: String, country: String): Outcome = on {
+        if (!online) return@on Outcome.Failed(Outcome.Reason.NoNetwork, "")
+        val next = Reset(Cloud(endpoints(country), store.deviceId(), country, clock, http), email)
+        login { next.cloud.sendResetCode(email); reset = next }
+    }
+
+    override suspend fun resetPassword(code: String, password: String): Outcome = on {
+        val r = reset ?: return@on Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+        if (!online) return@on Outcome.Failed(Outcome.Reason.NoNetwork, "")
+        login {
+            if (r.ticket.isEmpty() || r.code != code) { r.ticket = r.cloud.resetTicket(r.email, code); r.code = code }
+            r.cloud.setPassword(r.ticket, password)
+            reset = null
+        }
+    }
+
+    private suspend fun hangUp() { loop?.cancelAndJoin(); loop = null; renewing?.cancel(); renewing = null; dropLive() }
+
+    override suspend fun signOut(): Unit = on {
+        hangUp()
+        units.values.forEach { it.reading?.cancel(); it.confirming?.cancel() }
+        units.clear(); saved = null; cloud = null; portal = null; pending = null; reset = null
+        store.save(null)
+        robots.value = emptyList(); link.value = Link.Idle; session.value = Session.SignedOut
+    }
+
+    private suspend fun login(work: suspend () -> Unit): Outcome = try {
+        work(); Outcome.Done
+    } catch (e: LoginRefused) { if (wrongPassword(e.code)) Outcome.Failed(Outcome.Reason.WrongPassword, e.message.orEmpty())
+        else Outcome.Failed(Outcome.Reason.Rejected, listOf(e.message.orEmpty(), e.code).filter(String::isNotEmpty).joinToString(", code "))
+    } catch (_: AlreadyAdded) { Outcome.Failed(Outcome.Reason.AlreadyAdded, "")
+    } catch (_: UnknownEmail) { Outcome.Failed(Outcome.Reason.UnknownEmail, "")
+    } catch (_: NeedsDeviceCode) { Outcome.Failed(Outcome.Reason.Rejected, "this phone must be verified first")
+    } catch (e: IOException) { Outcome.Failed(Outcome.Reason.NoReply, "") }
+
+    private suspend fun finish(target: Cloud, email: String, country: String, account: Pair<String, String>) {
+        val login = SavedLogin(email, country, account.first, account.second)
+        if (store.taken(login.uid)) throw AlreadyAdded()
+        hangUp()
+        if (saved?.uid != login.uid) { units.clear(); robots.value = emptyList() }
+        store.save(login)
+        pending = null
+        adopt(login, target)
+    }
+
+    private fun adopt(login: SavedLogin, target: Cloud) {
+        saved = login; cloud = target; portal = null
+        session.value = Session.SignedIn(login.email, login.country)
+        link.value = Link.Connecting
+        loop?.cancel()
+        loop = scope.launch { stayConnected() }
+    }
+
+    // ---- connection ----
+
+    override fun onNetwork(available: Boolean) {
+        val returned = available && !online
+        online = available
+        scope.launch {
+            if (!available && saved != null) link.value = Link.NoNetwork
+            if (returned) { dropLive(); opened = true } // The old socket belonged to the lost network.
+        }
+        wake.trySend(Unit)
+    }
+
+    override fun onForeground() { scope.launch { opened = true }; wake.trySend(Unit) }
+
+    private suspend fun stayConnected() {
+        var failures = 0
+        var liveFailures = 0
+        var liveRetryAt = 0L
+        var listed = false
+        myId = store.deviceId()
+        while (currentCoroutineContext().isActive) {
+            if (!online) { link.value = Link.NoNetwork; wake.receive(); continue }
+            try {
+                val renewed = portal == null || clock() >= portal!!.renewAt
+                val who = token()
+                if (renewed) dropLive() // MQTT authenticates with the portal token.
+                if (!listed || opened) { list(who); listed = true }
+                var ask = opened; opened = false
+                if (live?.connected != true && (clock() >= liveRetryAt || ask)) {
+                    dropLive()
+                    try {
+                        live = LiveUpdates.open(endpoints(saved!!.country), who, store.deviceId(), units.values.map { it.device },
+                            onMessage = { topic, body -> scope.launch { received(topic, body) } }, onLost = { wake.trySend(Unit) })
+                        liveFailures = 0; ask = true
+                    } catch (e: CancellationException) { throw e
+                    } catch (_: Exception) { liveRetryAt = clock() + backoff(++liveFailures) }
+                }
+                if (ask) units.values.forEach(::readAll)
+                else if (live?.connected != true) units.values.forEach { u -> if (u.numbered) { readStatus(u); if (u.isOut) readNumberedMap(u) } else { stateReads.forEach { ask(u, it) }; if (u.isOut) ask(u, position) } }
+                else units.values.filter { it.state.reach == Reach.Offline }.forEach { if (it.numbered) readStatus(it) else ask(it, stateReads[0]) }
+                // A map that didn't arrive is asked for again without anyone having to do anything.
+                units.values.filter { it.asked && it.state.mapUnread != null && it.state.reach == Reach.Online && it.reading?.isActive != true }
+                    .forEach { u -> u.reading = scope.launch { if (u.numbered) readNumberedMap(u) else readMap(u) } }
+                failures = 0
+                link.value = Link.Live
+                val quick = live?.connected != true && units.values.any { it.isOut }
+                withTimeoutOrNull(if (quick) 5_000L else 30_000L) { wake.receive() }
+            } catch (e: CancellationException) { throw e
+            } catch (_: LoginRefused) {
+                dropLive(); link.value = Link.Idle
+                saved?.let { session.value = Session.Expired(it.email, it.country) }
+                return
+            } catch (e: Exception) {
+                if (e is PortalRefused) portal = null
+                dropLive()
+                val wait = backoff(++failures)
+                link.value = if (online) Link.Retrying(failures, clock() + wait) else Link.NoNetwork
+                withTimeoutOrNull(wait) { wake.receive() }
+            }
+        }
+    }
+
+    /** Stays quick for the first ten tries, roughly a minute, then eases off to protect the account. */
+    private fun backoff(attempt: Int): Long { val top = minOf(if (attempt <= 10) 8_000L else 60_000L, 1000L shl attempt.coerceIn(0, 6)); return top / 2 + Random.nextLong(top / 2 + 1) }
+
+    /** Fully closed before returning: a new connection uses the same client id and would fight the old one. */
+    private suspend fun dropLive() { val old = live ?: return; live = null; withContext(NonCancellable + Dispatchers.IO) { old.close() } }
+
+    /** One renewal at a time, shared by everyone waiting. */
+    private suspend fun token(stale: PortalLogin? = null): PortalLogin {
+        portal?.takeIf { it !== stale && clock() < it.renewAt }?.let { return it }
+        val login = saved ?: throw LoginRefused("", "Signed out")
+        val running = renewing?.takeIf { it.isActive } ?: scope.async(SupervisorJob()) { cloud!!.portal(login.uid, login.accessToken) }.also { renewing = it }
+        return running.await().also { portal = it }
+    }
+
+    private suspend fun list(who: PortalLogin) {
+        val devices = cloud!!.devices(who)
+        units.keys.retainAll(devices.map { it.did }.toSet())
+        devices.forEach { d -> units[d.did]?.let { it.device = d } ?: run {
+            val kept = withContext(Dispatchers.IO) { lastMaps?.map(d.did, LAST) }
+            units[d.did] = RobotUnit(d).also { it.kept = kept }
+        } }
+        publish()
+    }
+
+    // ---- adding and removing robots ----
+
+    override suspend fun pair(ssid: String, password: String, joiner: HotspotJoiner, onStep: (PairStep) -> Unit): PairResult = on {
+        fun failed(why: PairResult.Why, detail: String = "") = PairResult.Failed(why, detail)
+        val target = cloud ?: return@on failed(PairResult.Why.NotSignedIn)
+        joiner.obstacle()?.let { return@on failed(it) }
+        onStep(PairStep.Preparing)
+        val salt = (1..2).map { "abcdefghijklmnopqrstuvwxyz0123456789"[java.security.SecureRandom().nextInt(36)] }.joinToString("")
+        val code = md5(ssid + password + salt)
+        val message = try {
+            val who = token()
+            val hosts = target.directory()
+            target.expectRobot(who, code)
+            buildMap<String, String> {
+                put("s", ssid); put("p", password); put("u", who.userId); put("sc", salt); put("sck2", code)
+                hosts.text("ngiotLb")?.let { put("lb", it) }
+                hosts["setApConfig"]?.let { put("i", it.toString()) }
+            }
+        } catch (_: LoginRefused) { return@on failed(PairResult.Why.NotSignedIn) } catch (_: IOException) { return@on failed(PairResult.Why.NoInternet) }
+
+        onStep(PairStep.JoiningRobot)
+        val delivery = try {
+            joiner.join { spot -> onStep(PairStep.SendingWifi); RobotSetup(spot).send(message) }
+                ?: return@on failed(PairResult.Why.HotspotNotJoined)
+        } catch (e: RobotSetup.Refused) { return@on failed(PairResult.Why.RobotRefused, "code ${e.message}") }
+        catch (e: HotspotBlocked) { return@on failed(e.why) }
+        catch (e: IOException) { return@on failed(PairResult.Why.RobotSilent, listOfNotNull(e.javaClass.simpleName, e.message).joinToString(": ")) }
+
+        onStep(PairStep.WaitingForRobot)
+        var found: JsonObject? = null
+        val until = clock() + 150_000
+        while (found == null && clock() < until) {
+            delay(2_000)
+            // The phone itself may be switching back to home Wi-Fi, so failures here are expected.
+            found = try { target.arrived(token(), code) } catch (_: IOException) { null } catch (_: LoginRefused) { return@on failed(PairResult.Why.NotSignedIn) }
+        }
+        val did = found.text("did") ?: return@on if (delivery == RobotSetup.Delivery.Unconfirmed)
+            failed(PairResult.Why.RobotSilent, "No confirmation") else failed(PairResult.Why.NeverCameOnline)
+
+        onStep(PairStep.Adding)
+        repeat(6) { attempt ->
+            try {
+                val who = token()
+                list(who)
+                if (did in units) {
+                    dropLive(); onForeground() // Live updates are subscribed per robot.
+                    return@on PairResult.Paired(RobotId(did), units[did]!!.device.name)
+                }
+                target.add(who, did, found.text("type").orEmpty(), null)
+            } catch (_: IOException) { } catch (_: LoginRefused) { return@on failed(PairResult.Why.NotSignedIn) }
+            delay(1_000L * (attempt + 1))
+        }
+        failed(PairResult.Why.NotAdded)
+    }
+
+    override suspend fun rename(robot: RobotId, name: String): Outcome = account(robot) { who, device -> cloud!!.rename(who, device, name) }
+
+    override suspend fun remove(robot: RobotId): Outcome = account(robot) { who, device -> cloud!!.remove(who, device); cleans?.forget(device.did); lastMaps?.forget(device.did) }
+
+    private suspend fun account(id: RobotId, work: suspend (PortalLogin, Device) -> Unit): Outcome = with(id) { u ->
+        try { val who = token(); work(who, u.device); list(who); Outcome.Done }
+        catch (e: PortalRefused) { Outcome.Failed(Outcome.Reason.Rejected, e.message.orEmpty()) }
+        catch (_: IOException) { Outcome.Failed(Outcome.Reason.NoReply, "") }
+        catch (_: LoginRefused) { Outcome.Failed(Outcome.Reason.NotSignedIn, "") }
+    }
+
+    // ---- reading ----
+
+    private val position = Read("getPos", element(listOf("chargePos", "deebotPos")))
+    private val RobotUnit.isOut get() = cleaning != null && cleaning != Activity.Idle
+    private val RobotUnit.isMapping get() = kind == QUICK_MAP && (cleaning == Activity.Cleaning || cleaning == Activity.Paused)
+
+    private fun readAll(u: RobotUnit) {
+        if (u.reading?.isActive == true) return
+        u.reading = scope.launch {
+            val gate = Semaphore(3)
+            // State first: it decides whether the robot is worth asking anything else.
+            if (u.numbered) { readStatus(u); readNumberedMap(u); u.asked = true; publish(); return@launch }
+            if (ask(u, stateReads[0]).let { it is Outcome.Failed && it.reason == Outcome.Reason.RobotOffline }) { u.asked = true; publish(); return@launch }
+            (stateReads.drop(1) + probes.filter { it !in u.absent && (it.proves.isEmpty() || it.proves.any { c -> c !in u.missing }) }).map { launch { gate.withPermit { ask(u, it) } } }.joinAll()
+            if (u.cleaning == null && u.has.isEmpty() && u.state.reach == Reach.Online && readStatus(u) is Outcome.Done) {
+                // It acknowledges the usual questions but answers none: a NEO 2.0 relative this app hasn't met.
+                u.numbered = true; readNumberedMap(u); u.asked = true; publish(); return@launch
+            }
+            if (u.device.clazz == T20) u.has += setOf(Capability.Housekeeper, Capability.GoToPoint)
+            // Known for the family, not for each model, so tryKind checks that they start.
+            if (u.device.clazz in n20s) u.has += setOf(Capability.Housekeeper, Capability.QuickMap) - u.refused
+            if (u.device.clazz == T20) u.has += setOf(Capability.QuickMap) - u.refused
+            // A station that only empties the bin also reports a state, so washing and drying need their own proof.
+            if (Capability.WashInterval in u.has || Capability.DryingDuration in u.has) u.has += setOf(Capability.WashMop, Capability.DryMop)
+            u.has += setOf(Capability.Locate, Capability.History, Capability.Relocate, Capability.RoomPasses, Capability.EditRooms, Capability.SwitchMap)
+            readMap(u)
+            u.asked = true
+            publish()
+        }
+    }
+
+    private suspend fun ask(u: RobotUnit, read: Read): Outcome {
+        if (read.name == "getCleanInfo" && !u.v2) {
+            val first = send(u, read.name, null)
+            if ((first as? Outcome.Failed)?.reason != Outcome.Reason.Unsupported) return first
+            return send(u, "getCleanInfo_V2", null).also { if (it is Outcome.Done) u.v2 = true }
+        }
+        val result = if (read.name == "getSched") askSchedules(u) else send(u, if (read.name == "getCleanInfo") "getCleanInfo_V2" else read.name, read.args)
+        if (result is Outcome.Done) { if (u.has.addAll(read.proves)) publish() }
+        else if (result is Outcome.Failed && result.reason == Outcome.Reason.Unsupported) u.absent += read
+        return result
+    }
+
+    /** Newer robots, the T20 among them, only answer the second form. The official app asks for type 1, cleaning. */
+    private suspend fun askSchedules(u: RobotUnit): Outcome {
+        val new = send(u, "getSched_V2", obj("type" to 1))
+        if (new is Outcome.Done) { u.newSchedules = true; u.state = u.state.copy(schedulesUnread = null); return new }
+        val old = if (u.newSchedules) new else send(u, "getSched", null)
+        // Said on screen instead of leaving the section out, which looked as if the app had no schedules.
+        u.state = u.state.copy(schedulesUnread = if (old is Outcome.Done) null else "${why(new)}; ${why(old)}")
+        return old
+    }
+    private fun why(o: Outcome) = (o as Outcome.Failed).let { it.detail.ifEmpty { it.reason.name } }
+
+    /** Repeats [once] until there is a map to draw. It returns what went wrong, or null when there is nothing more to ask. */
+    private suspend fun untilMapped(u: RobotUnit, once: suspend () -> String?) {
+        var why: String? = null
+        for (attempt in 0 until 3) {
+            if (attempt > 0) delay(1_500L * attempt)
+            why = once() ?: break
+            if (!online || u.state.reach == Reach.Offline) break
+        }
+        u.state = u.state.copy(mapUnread = why)
+        if (why == null && !u.noMap) keepMap(u)
+        publish()
+    }
+
+    /** Waits a little first, because the pieces of a map arrive one by one. */
+    private fun keepMap(u: RobotUnit) {
+        if (lastMaps == null) return
+        u.keeping?.cancel()
+        u.keeping = scope.launch {
+            delay(4_000)
+            val map = u.map.snapshot()?.takeIf { it.raster != null && !u.isMapping }?.copy(trace = emptyList()) ?: return@launch
+            u.kept = map
+            withContext(Dispatchers.IO) { runCatching { lastMaps.save(u.device.did, CleaningRecord(LAST, clock(), 0, 0, null, null), map) } }
+        }
+    }
+
+    private suspend fun readMap(u: RobotUnit) = untilMapped(u) { readMapOnce(u) }
+
+    private suspend fun readMapOnce(u: RobotUnit): String? {
+        ask(u, Read("getCachedMapInfo", null)).let { if (it is Outcome.Failed) return "map list: ${why(it)}" }
+        if (u.noMap) return null
+        val id = u.map.id ?: return "map list: none marked in use"
+        val outline = send(u, "getMajorMap", null)
+        val rooms = listOf("ar", "vw", "mw").map { send(u, "getMapSet", obj("mid" to id, "type" to it)) }.first()
+        ask(u, position)
+        if (u.isOut) send(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to 0))
+        if (withTimeoutOrNull(5_000) { while (u.map.snapshot() == null) delay(100); true } == true) return null
+        return "map $id: " + listOf("outline" to outline, "rooms" to rooms).joinToString { (what, o) -> "$what ${if (o is Outcome.Failed) why(o) else "empty"}" }
+    }
+
+    /** Sends one command, applies any data in the answer, and tracks whether the robot is reachable. */
+    private suspend fun send(u: RobotUnit, name: String, args: JsonElement?): Outcome {
+        val reply = try { exchange(u, name, args) } catch (e: LoginRefused) { return Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+        } catch (e: IOException) { return Outcome.Failed(if (online) Outcome.Reason.NoReply else Outcome.Reason.NoNetwork, "") }
+        if (reply.text("ret") != "ok") {
+            if (reply.num("errno") == 4200) { confirmOffline(u); return Outcome.Failed(Outcome.Reason.RobotOffline, "") }
+            return Outcome.Failed(Outcome.Reason.NoReply, "")
+        }
+        val message = reply["resp"] as? JsonObject ?: return Outcome.Done
+        heard(u, message)
+        val body = message["body"] as? JsonObject ?: return Outcome.Done
+        val code = body.num("code") ?: 0
+        if (code == 30007 && name == "charge") return Outcome.Done // Already on the dock.
+        if (code != 0) return Outcome.Failed(if (code == 20003 || code == 20011) Outcome.Reason.Unsupported else Outcome.Reason.Rejected, fault(code)?.message ?: body.text("msg") ?: "code $code")
+        // "OK" with nothing in it means the robot doesn't know the question. Taking it as a yes showed features that don't exist.
+        if (name.startsWith("get") && !body["data"].present()) return unsupported
+        body["data"]?.let { runCatching { apply(u, name, it) } }
+        publish()
+        return Outcome.Done
+    }
+
+    private suspend fun exchange(u: RobotUnit, name: String, args: JsonElement?): JsonObject {
+        val who = token()
+        val first = cloud!!.command(who, u.device, name, args)
+        // errno 3 is "authentication error": the portal token died early. Renew once and repeat.
+        return if (first.text("ret") != "ok" && first.num("errno") == 3) cloud!!.command(token(stale = who), u.device, name, args) else first
+    }
+
+    private fun heard(u: RobotUnit, message: JsonObject) {
+        u.confirming?.cancel(); u.confirming = null
+        val back = u.state.reach == Reach.Offline
+        val firmware = (message["header"] as? JsonObject).text("fwVer")
+        u.state = u.state.copy(reach = Reach.Online, lastHeardAt = clock(), firmware = firmware ?: u.state.firmware)
+        if (back) scope.launch { readAll(u) }
+    }
+
+    /** One 4200 is not proof. Ask again after a pause; only a second 4200 shows the robot as offline. */
+    private fun confirmOffline(u: RobotUnit) {
+        if (u.confirming?.isActive == true || u.state.reach == Reach.Offline) return
+        u.confirming = scope.launch {
+            delay(3_000)
+            val again = try { exchange(u, "getBattery", null) } catch (_: IOException) { return@launch } catch (_: LoginRefused) { return@launch }
+            if (again.num("errno") == 4200) { u.state = u.state.copy(reach = Reach.Offline); publish() }
+            else (again["resp"] as? JsonObject)?.let { u.confirming = null; heard(u, it); publish() }
+        }
+    }
+
+    private var myId = ""
+
+    private fun received(topic: String, bytes: ByteArray) {
+        val part = topic.split('/')
+        val message = runCatching { json.parseToJsonElement(bytes.decodeToString()) as JsonObject }.getOrNull() ?: return
+        if (part.getOrNull(1) == "atr") {
+            val u = units[part.getOrNull(3)] ?: return
+            heard(u, message)
+            val data = (message["body"] as? JsonObject)?.get("data")
+            when (part[2]) {
+                "10000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { status(u, it) } } }
+                "30000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { numberedMap(u, it) } } }
+                else -> data?.let { runCatching { apply(u, part[2], it) } }
+            }
+            publish()
+        } else if (part.getOrNull(1) == "p2p" && part.size > 10) {
+            // Another phone or the official app changed something: re-read it once the robot agrees.
+            // Our own commands are echoed too, and were already read back.
+            if (part[9] == "q") { if (part[5] != myId) units[part[6]]?.let { if (it.requests.size > 50) it.requests.clear(); it.requests[part[10]] = part[2] } }
+            else units[part[3]]?.let { u ->
+                val name = u.requests.remove(part[10]) ?: return
+                heard(u, message); publish()
+                if (name.startsWith("set") || name.startsWith("clean") || name == "charge" || u.numbered) scope.launch { reread(u, name) }
+            }
+        }
+    }
+
+    private suspend fun reread(u: RobotUnit, name: String) {
+        if (u.numbered) { readStatus(u); return }
+        when (name) {
+            "clean", "clean_V2", "charge" -> { ask(u, stateReads[1]); ask(u, stateReads[2]) }
+            "setMapSubSet", "setMapSet", "setMajorMap", "setCachedMapInfo" -> readMap(u)
+            else -> { val get = "get" + name.removePrefix("set").removeSuffix("_V2"); probes.firstOrNull { it.name == get }?.let { ask(u, it) } }
+        }
+    }
+
+    // ---- parsing ----
+
+    /** Robots push "onBattery", "reportStats" and so on with the same data as "getBattery". */
+    private fun applyMap(u: RobotUnit, topic: String, d: JsonObject) {
+        when (topic) {
+            "MajorMap" -> {
+                val id = d.text("mid") ?: return
+                if (id != u.map.id) return
+                val sums = d.text("value").orEmpty().split(',').mapNotNull { it.trim().toLongOrNull() }
+                u.map.outdated(sums).forEach { i -> scope.launch { mapGate.withPermit { send(u, "getMinorMap", obj("mid" to id, "type" to "ol", "pieceIndex" to i)) } } }
+            }
+            "MinorMap" -> if (d.text("type") in listOf(null, "ol")) u.map.piece(d.num("pieceIndex") ?: return, d.text("pieceValue") ?: return)
+            "MapSet" -> {
+                val id = d.text("mid") ?: return
+                if (id != u.map.id) return
+                val type = d.text("type") ?: return
+                if (type == "ar") u.roomSet = d.text("msid") ?: "0"
+                val ids = (d["subsets"] as? JsonArray).orEmpty().mapNotNull { it.num("mssid") }
+                when (type) { "ar" -> u.map.rooms(ids.toSet()); "vw" -> u.map.boundaries(BoundaryKind.NoGo, ids.toSet()); "mw" -> u.map.boundaries(BoundaryKind.NoMop, ids.toSet()) }
+                ids.forEach { sub -> scope.launch { mapGate.withPermit { send(u, "getMapSubSet", obj("mid" to id, "msid" to (d.text("msid") ?: "0"), "type" to type, "mssid" to sub.toString())) } } }
+            }
+            "MapSubSet" -> {
+                val sub = d.num("mssid") ?: return
+                val value = d.text("value") ?: return
+                val shape = points(if (d.num("compress") == 1) inflate(value).decodeToString() else value)
+                when (d.text("type")) {
+                    "ar" -> {
+                        val name = d.text("name")?.trim()?.ifEmpty { null } ?: roomNames.getOrNull(d.num("subtype") ?: d.num("subType") ?: 0) ?: "Room ${sub + 1}"
+                        u.map.rooms[sub] = RoomArea(sub, name, shape); u.has += Capability.Rooms
+                    }
+                    "vw" -> u.map.boundary(Boundary(sub, BoundaryKind.NoGo, shape))
+                    "mw" -> u.map.boundary(Boundary(sub, BoundaryKind.NoMop, shape))
+                }
+            }
+            "MapTrace" -> {
+                val start = d.num("traceStart") ?: 0
+                u.map.trace(start, d.text("traceValue").orEmpty())
+                val next = start + 200
+                if (next < (d.num("totalCount") ?: 0)) scope.launch { send(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to next)) }
+            }
+        }
+    }
+    private val mapGate = Semaphore(3)
+
+    private fun apply(u: RobotUnit, name: String, data: JsonElement) {
+        val topic = name.replaceFirst(Regex("^(get|on|off|report)"), "").removeSuffix("_V2")
+        if (topic == "LifeSpan") { parts(u, data as? JsonArray ?: return); return }
+        if (topic == "Sched") { schedules(u, data); return }
+        if (topic == "Error") {
+            val codes = (data as? JsonObject)?.get("code") as? JsonArray ?: return
+            u.state = u.state.copy(fault = codes.lastOrNull()?.jsonPrimitive?.intOrNull?.let(::fault)); return
+        }
+        val d = data as? JsonObject ?: return
+        val s = u.state
+        val set = s.settings
+        fun settings(new: Settings) { u.state = u.state.copy(settings = new) }
+        when (topic) {
+            "Battery" -> u.state = s.copy(battery = d.num("value") ?: s.battery)
+            "ChargeState" -> {
+                val charging = d.on("isCharging")
+                u.state = s.copy(charging = charging)
+                // A robot can recharge half way through a clean, so ask rather than assume it finished.
+                if (charging == true && name.startsWith("on") && u.isOut) scope.launch { ask(u, stateReads[1]) }
+            }
+            "CleanInfo" -> {
+                val was = u.isOut; val mapped = u.isMapping; val before = u.cleaning
+                u.cleaning = when (d.text("state")) {
+                    "clean" -> when ((d["cleanState"] as? JsonObject).text("motionState")) { "pause" -> Activity.Paused; "goCharging" -> Activity.Returning; else -> Activity.Cleaning }
+                    "washing" -> Activity.WashingMop
+                    "goCharging" -> Activity.Returning
+                    "idle" -> Activity.Idle
+                    else -> u.cleaning
+                }
+                if (!u.isOut || u.cleaning == Activity.Returning) u.kind = null
+                (d["cleanState"] as? JsonObject)?.let { c -> u.kind = c.text("type") ?: (c["content"] as? JsonObject)?.let { (it["subContent"] as? JsonObject).text("type") ?: it.text("type") } }
+                if (u.isOut && !was) { u.map.clearTrace(); scope.launch { ask(u, position); send(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to 0)) } }
+                if (mapped && !u.isMapping) scope.launch { readMap(u); publish() }
+                follow(u, before, mapped)
+                if (!u.isOut && was) scope.launch { stateReads.drop(2).forEach { ask(u, it) }; ask(u, probes.first { it.name == "getTotalStats" }) }
+            }
+            "StationState" -> u.station = if (d.num("state") != 1) null else when ((d["content"] as? JsonObject).num("type")) { 1 -> Activity.Emptying; 2 -> Activity.DryingMop; 3, 4 -> Activity.WashingMop; else -> null }
+            "Stats" -> u.state = s.copy(job = Job(d.num("area"), d.num("time"), d.text("type")))
+            "TotalStats" -> u.state = s.copy(totals = Totals(d.num("area") ?: return, d.text("time")?.toLongOrNull() ?: return, d.num("count") ?: return))
+            "Speed" -> settings(set.copy(suction = suctions[d.num("speed")]))
+            "WaterInfo" -> { settings(set.copy(water = Water.entries.getOrNull((d.num("amount") ?: 0) - 1) ?: set.water)); u.state = u.state.copy(mopAttached = d.on("enable")) }
+            "WorkMode" -> settings(set.copy(workMode = WorkMode.entries.getOrNull(d.num("mode") ?: -1)))
+            "CleanCount" -> settings(set.copy(passes = d.num("count")))
+            "CustomAreaMode" -> settings(set.copy(depth = depths[d.num("sweepMode")]))
+            "BorderSpin" -> settings(set.copy(edgeDeepClean = d.on("enable")))
+            "CleanPreference" -> settings(set.copy(roomPreferences = d.on("enable")))
+            "MultiMapState" -> settings(set.copy(multiMap = d.on("enable")))
+            "BreakPoint" -> settings(set.copy(continuousCleaning = d.on("enable")))
+            "CarpertPressure" -> settings(set.copy(carpetBoost = d.on("enable")))
+            "TrueDetect" -> settings(set.copy(obstacleDetection = d.on("enable")))
+            "ChildLock" -> settings(set.copy(childLock = d.on("on")))
+            "VoiceAssistantState" -> settings(set.copy(voiceAssistant = d.on("enable") ?: d.on("state")))
+            "VoiceSimple" -> settings(set.copy(voiceReports = d.on("on")))
+            "Volume" -> settings(set.copy(volume = d.num("volume"), volumeMax = d.num("total")))
+            "AutoEmpty" -> settings(set.copy(autoEmpty = d.on("enable")))
+            "WashInfo" -> settings(set.copy(washIntervalMinutes = d.num("interval")))
+            "DryingDuration" -> settings(set.copy(dryingHours = d.num("duration")?.let { if (it >= 60) it / 60 else it })).also { minutes[u.device.did] = (d.num("duration") ?: 0) >= 60 }
+            "Block" -> settings(set.copy(doNotDisturb = d.on("enable")?.let { QuietHours(it, d.text("start") ?: "22:00", d.text("end") ?: "07:00") }))
+            "Ota" -> { settings(set.copy(autoUpdate = d.on("autoSwitch"))); (d.text("cver") ?: d.text("ver"))?.let { u.state = u.state.copy(firmware = it) } }
+            "NetInfo" -> u.state = s.copy(network = Network(d.text("ip"), d.text("ssid"), d.num("rssi")))
+            "Pos" -> {
+                pose(d["chargePos"])?.let { u.map.dock = it }
+                pose(d["deebotPos"])?.let { u.map.robot = it; if (u.isOut) u.map.step(it) }
+            }
+            "CachedMapInfo" -> {
+                val listed = (d["info"] as? JsonArray ?: return).filter { (it.text("mid") ?: "0") != "0" }
+                // Robots do mark the map they are using as unfinished. Only while drawing a new one is that a reason to skip it.
+                val all = listed.filter { it.num("built") != 0 || it.num("using") == 1 && !u.isMapping }
+                u.noMap = listed.isEmpty()
+                val before = u.map.id
+                val current = all.firstOrNull { it.num("using") == 1 }
+                // With none marked, show the one last chosen by hand, or the only one there is.
+                val shown = current ?: if (u.map.id == null) all.firstOrNull { it.num("userUsing") == 1 } ?: all.singleOrNull() else null
+                if (shown != null || listed.isEmpty()) { u.map.use(shown.text("mid")); u.map.rotation = shown.num("angle") ?: 0 }
+                u.map.maps = all.mapIndexed { i, it -> SavedMap(it.text("mid").orEmpty(), it.text("name")?.ifBlank { null } ?: "Map ${i + 1}", it === current, all.size > 3 && it.num("index") == 3) }
+                // A push says which map is in use now, but not what is on it.
+                if (name.startsWith("on") && u.map.id != before) scope.launch { readMap(u); publish() }
+                if (current != null) u.has += setOf(Capability.Zones, Capability.EditBoundaries)
+            }
+            else -> applyMap(u, topic, d)
+        }
+    }
+    /** Robots whose drying time is counted in minutes instead of hours. */
+    private val minutes = HashMap<String, Boolean>()
+
+    private fun pose(e: JsonElement?): Pose? {
+        val p = (e as? JsonArray)?.firstOrNull() ?: e as? JsonObject ?: return null
+        if (p.num("invalid") == 1) return null
+        return Pose(p.text("x")?.toFloatOrNull() ?: return null, p.text("y")?.toFloatOrNull() ?: return null, p.text("a")?.toFloatOrNull() ?: 0f)
+    }
+
+    private fun parts(u: RobotUnit, list: JsonArray) {
+        val fresh = list.mapNotNull {
+            val part = partNames.entries.firstOrNull { p -> p.value == it.text("type") }?.key ?: return@mapNotNull null
+            if (part == Part.DustBag && Capability.EmptyDustbin in u.missing) return@mapNotNull null // The bag sits in the station.
+            val left = it.num("left") ?: return@mapNotNull null
+            val total = it.num("total")?.takeIf { t -> t > 0 } ?: return@mapNotNull null
+            Consumable(part, (left * 100f / total).roundToInt().coerceIn(0, 100), left)
+        }
+        u.state = u.state.copy(consumables = (u.state.consumables.filter { old -> fresh.none { it.part == old.part } } + fresh).sortedBy { it.part })
+    }
+
+    private fun schedules(u: RobotUnit, data: JsonElement) {
+        val list = data as? JsonArray ?: (data as? JsonObject)?.let { it["schedules"] ?: it["list"] } as? JsonArray ?: return
+        u.rawSchedules.clear()
+        list.filterIsInstance<JsonObject>().forEach { raw -> raw.text("sid")?.let { u.rawSchedules[it] = raw } }
+        u.state = u.state.copy(schedules = list.mapNotNull { e ->
+            val repeat = e.text("repeat")?.takeIf { it.length == 7 } ?: return@mapNotNull null
+            val what = ((e as JsonObject)["content"] as? JsonObject).text("jsonStr")?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
+            val inner = (what as? JsonObject)?.get("content") as? JsonObject // Only the newer form nests it.
+            val rooms = if ((inner ?: what).text("type") == "spotArea") (if (inner != null) inner.text("value") else what.text("content")).orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() } else emptyList()
+            // The robot's string starts on Sunday.
+            Schedule(e.text("sid").orEmpty(), e.on("enable") ?: false, e.num("hour") ?: 0, e.num("minute") ?: 0, (1..7).map { repeat[it % 7] == '1' }, rooms, e.text("mid")?.ifEmpty { null })
+        })
+    }
+
+    private fun RobotUnit.shown() = map.snapshot() ?: kept?.takeIf { !noMap && (map.id == null || map.id == it.id) }?.copy(remembered = true)
+
+    private fun publish() {
+        robots.value = units.values.map { u ->
+            val s = u.state
+            val activity = when {
+                u.isOut -> u.cleaning
+                u.station != null -> u.station
+                s.charging == true -> if (s.battery == 100) Activity.Docked else Activity.Charging
+                s.fault != null -> Activity.Error
+                else -> u.cleaning
+            }
+            Robot(RobotId(u.device.did), u.device.name, u.device.model, u.device.clazz, u.has.toSet(), s.copy(activity = activity, maps = u.map.maps, mapping = u.isMapping), u.shown(), u.device.photo, u.model.suctions, u.model.waters, u.model.modes, u.asked,
+                // Only the T20 family is known to have the quick one.
+                if (Capability.CleanDepth !in u.has) emptyList() else Depth.entries.filter { it != Depth.Quick || u.device.clazz == T20 || s.settings.depth == Depth.Quick })
+        }
+    }
+
+    // ---- control ----
+
+    override suspend fun refresh(robot: RobotId): Unit = on { units[robot.did]?.let { readAll(it); it.reading?.join() } }
+
+    override suspend fun clean(robot: RobotId, plan: CleanPlan): Outcome = with(robot) { u ->
+        if (u.numbered) return@with cleanNumbered(u, plan)
+        val have = u.state.settings
+        val zones = (plan.selection as? Selection.Zones)?.zones
+        val steps = listOfNotNull(
+            plan.workMode?.takeIf { it != have.workMode }?.let(Change::SetWorkMode),
+            plan.depth?.takeIf { it != have.depth }?.let(Change::SetDepth),
+            plan.suction?.takeIf { it != have.suction }?.let(Change::SetSuction),
+            plan.water?.takeIf { it != have.water }?.let(Change::SetWater),
+            plan.passes.takeIf { plan.selection == Selection.WholeHome && Capability.CleanCount in u.has && it != have.passes }?.let(Change::SetPasses),
+            // Always sent when asked for: a stale "already on" here is exactly what must not happen.
+            plan.edgeDeepClean?.let(Change::SetEdgeDeepClean),
+        )
+        for (step in steps) apply(u, step).let { if (it is Outcome.Failed) return@with it }
+        val result = when (val what = plan.selection) {
+            Selection.WholeHome -> if (u.v2) send(u, "clean_V2", v2("start", "auto")) else send(u, "clean", obj("act" to "start", "type" to "auto"))
+            Selection.Housekeeper -> if (u.device.clazz == T20) send(u, "clean_V2", v2("start", "entrust")) else if (Capability.Housekeeper in u.has) tryKind(u, "entrust", Capability.Housekeeper, "Housekeeper", v2("start", "entrust")) else unsupported
+            is Selection.Rooms -> if (u.v2) send(u, "clean_V2", v2("start", "spotArea", obj("value" to what.ids.joinToString(","), "count" to plan.passes))) else send(u, "clean", obj("act" to "start", "type" to "spotArea", "content" to what.ids.joinToString(","), "count" to plan.passes))
+            // Several zones in one command is not documented for these models, so only one is accepted.
+            is Selection.Zones -> if (zones!!.size != 1) unsupported else zones[0].run {
+                if (u.v2) send(u, "clean_V2", v2("start", "customArea", obj("value" to listOf(left, top, right, bottom).joinToString(",") { it.roundToInt().toString() }, "count" to plan.passes)))
+                else send(u, "clean", obj("act" to "start", "type" to "customArea", "content" to listOf(left, top, right, bottom).joinToString(",") { it.roundToInt().toString() }, "count" to plan.passes))
+            }
+            is Selection.Saved -> unsupported
+        }
+        if (result is Outcome.Done) ask(u, stateReads[1])
+        result
+    }
+
+    /** For a model that may not have it: a robot can say OK and do nothing, or start an ordinary clean instead. */
+    private suspend fun tryKind(u: RobotUnit, kind: String, needs: Capability, name: String, command: JsonObject): Outcome {
+        fun without(why: String): Outcome { u.refused += needs; u.has -= needs; publish(); return Outcome.Failed(Outcome.Reason.Rejected, why) }
+        u.kind = null
+        val sent = send(u, "clean_V2", command)
+        if (sent is Outcome.Failed && sent.reason != Outcome.Reason.Unsupported && sent.reason != Outcome.Reason.Rejected) return sent
+        if (sent is Outcome.Done) repeat(6) {
+            ask(u, stateReads[1])
+            if (u.isOut && u.kind == kind) return sent
+            if (u.isOut && u.kind != null) return without("it doesn't have $name and started an ordinary clean instead.")
+            delay(1_000)
+        }
+        if (u.isOut) return sent // It is out but doesn't say what for.
+        // A fault or a flat battery is refused too, and says nothing about the feature.
+        if (sent is Outcome.Failed && sent.reason == Outcome.Reason.Rejected) return sent
+        return without("it didn't start $name. This model may not have it.")
+    }
+
+    /** Never sent while a saved map could be lost: a robot that keeps one map may overwrite it with the new one. */
+    private suspend fun quickMap(u: RobotUnit): Outcome {
+        fun no(why: String) = Outcome.Failed(Outcome.Reason.Rejected, why)
+        if (u.isOut) return no("it's busy. Send it back to the dock first.")
+        val listed = ask(u, Read("getCachedMapInfo", null))
+        if (listed is Outcome.Failed && listed.reason != Outcome.Reason.Unsupported) return listed
+        if (u.map.maps.any { it.temporary }) return no("it already holds a temporary map. Keep or delete that one first.")
+        if (u.map.maps.isNotEmpty() && u.state.settings.multiMap != true) {
+            val kept = set(u, "MultiMapState", obj("enable" to 1)) { it.multiMap == true }
+            if (kept is Outcome.Failed) return no("it couldn't be set to keep more than one map, so nothing was started and your map is safe.")
+        }
+        val result = tryKind(u, QUICK_MAP, Capability.QuickMap, "quick mapping", obj("act" to "start", "content" to obj("type" to QUICK_MAP)))
+        // Nobody asked for the ordinary clean it started instead.
+        if (result is Outcome.Failed && u.isOut) send(u, "charge", obj("act" to "go"))
+        return result
+    }
+
+    /** Changes the list of saved maps and waits until the robot reports it changed. */
+    private suspend fun savedMaps(u: RobotUnit, name: String, args: JsonObject, confirmed: (List<SavedMap>) -> Boolean): Outcome {
+        send(u, name, args).let { if (it is Outcome.Failed) return it }
+        repeat(8) {
+            if (it > 0) delay(600)
+            if (ask(u, Read("getCachedMapInfo", null)) is Outcome.Done && confirmed(u.map.maps)) { readMap(u); publish(); return Outcome.Done }
+        }
+        return Outcome.Failed(Outcome.Reason.Rejected, "the maps didn't change.")
+    }
+
+    override suspend fun goTo(robot: RobotId, point: Point): Outcome = with(robot) { u ->
+        if (Capability.GoToPoint !in u.has) return@with unsupported
+        send(u, "clean_V2", v2("start", "mapPoint", obj("total" to 0, "donotClean" to 0, "count" to 0, "value" to "${point.x.roundToInt()},${point.y.roundToInt()}"))).also { ask(u, stateReads[1]) }
+    }
+
+    override suspend fun act(robot: RobotId, action: Action): Outcome = with(robot) { u ->
+        if (u.numbered) return@with actNumbered(u, action)
+        fun clean(act: String) = if (u.v2) "clean_V2" to v2(act, "") else "clean" to obj("act" to act)
+        val needs = when (action) {
+            Action.EmptyDustbin -> Capability.EmptyDustbin
+            Action.WashMop, Action.StopWashMop -> Capability.WashMop
+            Action.DryMop, Action.StopDryMop -> Capability.DryMop
+            Action.QuickMap -> Capability.QuickMap
+            else -> null
+        }
+        val station = needs != null && action != Action.QuickMap
+        if (needs != null && needs !in u.has) return@with unsupported
+        val result = when (action) {
+            Action.Pause -> clean("pause").let { send(u, it.first, it.second) }
+            Action.Resume -> clean("resume").let { send(u, it.first, it.second) }
+            Action.Stop -> clean("stop").let { send(u, it.first, it.second) }
+            Action.Dock -> send(u, "charge", obj("act" to "go"))
+            Action.Locate -> send(u, "playSound", obj("count" to 1, "sid" to 30))
+            Action.Relocate -> send(u, "setRelocationState", obj("mode" to "manu"))
+            Action.QuickMap -> quickMap(u)
+            Action.EmptyDustbin -> send(u, "stationAction", obj("act" to 1, "type" to 1))
+            Action.DryMop -> send(u, "stationAction", obj("act" to 1, "type" to 2))
+            Action.StopDryMop -> send(u, "stationAction", obj("act" to 4, "type" to 2))
+            Action.WashMop -> send(u, "clean_V2", v2("start", "washing"))
+            Action.StopWashMop -> send(u, "clean_V2", v2("stop", "washing"))
+        }
+        if (result is Outcome.Done && action != Action.Locate) { ask(u, stateReads[1]); ask(u, stateReads[2]); if (station) ask(u, probes[0]) }
+        result
+    }
+
+    override suspend fun change(robot: RobotId, change: Change): Outcome = with(robot) { u -> if (u.numbered) changeNumbered(u, change) else apply(u, change) }
+
+    // ---- past cleans ----
+
+    private fun Activity?.working() = this == Activity.Cleaning || this == Activity.Paused
+
+    /** Notices a clean beginning and ending. */
+    private fun follow(u: RobotUnit, before: Activity?, mapping: Boolean = false) {
+        // A recharge halfway is part of the same clean, so only leaving the dock starts another.
+        if (u.isOut && (before == null || before == Activity.Idle)) u.began = if (before == null) null else clock()
+        if (!before.working() || u.cleaning.working() || mapping || cleans == null) return
+        val job = u.state.job; val end = clock()
+        scope.launch {
+            // Live updates can miss a few steps; the robot still has the whole path.
+            if (u.numbered) u.map.id?.let { readTrace(u, it) } else readPath(u)
+            keep(u, job, u.began ?: (end - (job?.seconds ?: 0) * 1000L).also { u.began = it }, exact = true)
+        }
+    }
+
+    /** The last path a docked robot still holds, from a clean that ended while this app wasn't there to see it. */
+    private suspend fun missed(u: RobotUnit) {
+        if (cleans == null || u.cleaning != Activity.Idle) return
+        if (readTrace(u, u.map.id ?: return) && !withContext(Dispatchers.IO) { cleans.has(u.device.did, traceName(u) ?: return@withContext true) }) keep(u, u.state.job, clock(), exact = false)
+    }
+
+    private fun traceName(u: RobotUnit) = u.map.traceId?.ifEmpty { null }?.let { "trace-${u.map.id}-$it" }
+
+    private suspend fun readTrace(u: RobotUnit, map: String): Boolean {
+        val t = number(u, Topic.MAP, obj("mapId" to map, "fields" to listOf("mapTraceData"))).second?.get("mapTraceData") as? JsonObject ?: return false
+        val steps = runCatching { numberedTrace(t) }.getOrNull() ?: return false
+        if ((t.num("start") ?: 0) != 0 || steps.size < u.map.steps || steps.isEmpty()) return false
+        u.map.traceId = t.text("traceId"); u.map.follow(0, steps)
+        return true
+    }
+
+    /** The same for robots that hand their path over in pages. It is left as it was unless every page arrives. */
+    private suspend fun readPath(u: RobotUnit) {
+        val all = ArrayList<Point>()
+        for (page in 0 until 100) {
+            val reply = try { exchange(u, "getMapTrace", obj("pointCount" to 200, "traceStart" to page * 200)) } catch (_: IOException) { return } catch (_: LoginRefused) { return }
+            val d = ((reply["resp"] as? JsonObject)?.get("body") as? JsonObject)?.get("data") as? JsonObject ?: return
+            all += runCatching { tracePoints(d.text("traceValue").orEmpty()) }.getOrNull() ?: return
+            if ((page + 1) * 200 >= (d.num("totalCount") ?: return)) break
+        }
+        if (all.size >= u.map.steps) u.map.follow(0, all)
+    }
+
+    private suspend fun keep(u: RobotUnit, job: Job?, startedAt: Long, exact: Boolean) {
+        val map = u.map.snapshot() ?: return
+        if (map.trace.size < 5) return // It never got going.
+        val record = CleaningRecord((if (u.numbered) traceName(u) else null) ?: "clean-$startedAt", startedAt, job?.seconds ?: 0, job?.areaM2 ?: 0, null, null, true, exact)
+        withContext(Dispatchers.IO) { runCatching { cleans?.save(u.device.did, record, map) } }
+    }
+
+    override suspend fun cleanMap(robot: RobotId, record: CleaningRecord): FloorMap? =
+        if (record.hasMap) withContext(Dispatchers.IO) { cleans?.map(robot.did, record.id) } else null
+
+    override suspend fun cleanPicture(record: CleaningRecord): ByteArray? = on {
+        val url = record.imageUrl ?: return@on null
+        try { cloud?.picture(token(), url) } catch (_: IOException) { null } catch (_: LoginRefused) { null }
+    }
+
+    // ---- the NEO 2.0 family ----
+
+    /** Sends one numbered message. The data is null when the robot only acknowledged it. */
+    private suspend fun number(u: RobotUnit, topic: String, data: JsonObject): Pair<Outcome, JsonObject?> {
+        val reply = try { cloud!!.numbered(token(), u.device, topic, data) } catch (_: LoginRefused) { return Outcome.Failed(Outcome.Reason.NotSignedIn, "") to null
+        } catch (_: IOException) { return Outcome.Failed(if (online) Outcome.Reason.NoReply else Outcome.Reason.NoNetwork, "") to null }
+        val body = reply["body"] as? JsonObject ?: return Outcome.Done to null
+        val code = body.num("code") ?: 0
+        if (code != 0) return Outcome.Failed(Outcome.Reason.Rejected, body.text("msg") ?: "code $code") to null
+        return Outcome.Done to (body["data"] as? JsonObject)?.takeIf { it.isNotEmpty() }
+    }
+
+    private suspend fun readStatus(u: RobotUnit): Outcome {
+        repeat(3) { attempt ->
+            // The first question after connecting often comes back empty.
+            if (attempt > 0) delay(1_000)
+            val (result, data) = number(u, Topic.STATUS, obj("fields" to statusFields))
+            if (data != null) {
+                u.state = u.state.copy(reach = Reach.Online, lastHeardAt = clock())
+                u.seen.remove("status") // Older than what was just read.
+                status(u, data); publish()
+                return Outcome.Done
+            }
+            if ((result as? Outcome.Failed)?.reason in listOf(Outcome.Reason.NotSignedIn, Outcome.Reason.NoNetwork)) return result
+        }
+        // It went quiet. Ecovacs' own list says whether that means offline.
+        val there = try { cloud!!.devices(token()).firstOrNull { it.did == u.device.did }?.online } catch (_: IOException) { null } catch (_: LoginRefused) { null }
+        if (there == false) { u.state = u.state.copy(reach = Reach.Offline); publish(); return Outcome.Failed(Outcome.Reason.RobotOffline, "") }
+        return Outcome.Failed(Outcome.Reason.NoReply, "")
+    }
+
+    private fun status(u: RobotUnit, d: JsonObject) {
+        if ("status" in d) u.seen.remove("workMode")
+        u.seen += d.filterValues { it.present() }
+        val was = u.cleaning; val wasOut = u.isOut
+        numberedActivity(u.seen)?.let { u.cleaning = it }
+        if (u.isOut && !wasOut) u.map.clearTrace()
+        val s = u.state
+        val set = s.settings
+        val info = d["deviceInfo"]
+        val parts = (d["consumables"] as? JsonArray).orEmpty().mapNotNull { e ->
+            val part = numberedParts.entries.firstOrNull { it.value == e.text("type") }?.key ?: return@mapNotNull null
+            val left = e.num("left") ?: return@mapNotNull null
+            val total = e.num("total")?.takeIf { it > 0 } ?: return@mapNotNull null
+            Consumable(part, (left * 100f / total).roundToInt().coerceIn(0, 100), left)
+        }.sortedBy { it.part }
+        u.state = s.copy(
+            battery = d.num("battery") ?: s.battery,
+            charging = d.on("chargeStatus") ?: s.charging,
+            fault = if ("error" !in d) s.fault else numberedFault(d["error"])?.let { Fault(it, "The robot reports problem $it. Check it for a blockage") },
+            job = if ("cleanArea" in d || "cleanTime" in d) Job(d.num("cleanArea") ?: s.job?.areaM2, d.num("cleanTime")?.times(60) ?: s.job?.seconds, null) else s.job,
+            totals = d.num("cleanAreaTotal")?.let { Totals(it, (d.num("cleanTimeTotal") ?: 0) * 60L, d.num("cleanCountTotal") ?: 0) } ?: s.totals,
+            consumables = parts.ifEmpty { s.consumables },
+            network = info.text("ip")?.let { Network(it, info.text("ssid"), info.num("rssi")) } ?: s.network,
+            firmware = info.text("fwVersion") ?: s.firmware,
+            mopAttached = d.text("mopState")?.let { it == "installed" } ?: s.mopAttached,
+            settings = set.copy(
+                suction = fans[d.text("fanMode")] ?: set.suction, water = flows[d.text("waterMode")] ?: set.water,
+                childLock = d.on("childLock") ?: set.childLock, continuousCleaning = d.on("breakCleanSwitch") ?: set.continuousCleaning,
+                carpetBoost = d.on("autoBoost") ?: set.carpetBoost, volume = d.num("volume") ?: set.volume, volumeMax = 10,
+                doNotDisturb = d.on("disturbSwitch")?.let { QuietHours(it, null, null) } ?: set.doNotDisturb,
+            ),
+        )
+        mapOf(
+            "fanMode" to Capability.Suction, "waterMode" to Capability.Water, "childLock" to Capability.ChildLock, "breakCleanSwitch" to Capability.ContinuousCleaning,
+            "autoBoost" to Capability.CarpetBoost, "volume" to Capability.Volume, "disturbSwitch" to Capability.DoNotDisturb, "consumables" to Capability.Consumables,
+            "cleanAreaTotal" to Capability.Totals, "deviceInfo" to Capability.Network,
+        ).forEach { (field, proves) -> if (d[field].present()) u.has += proves }
+        u.has += Capability.Locate
+        if (cleans != null) u.has += Capability.History
+        follow(u, was)
+    }
+
+    private suspend fun readNumberedMap(u: RobotUnit) = untilMapped(u) { readNumberedMapOnce(u) }
+
+    private suspend fun readNumberedMapOnce(u: RobotUnit): String? {
+        val (result, data) = number(u, Topic.MAP, obj("fields" to listOf("mapInfos")))
+        val maps = data?.get("mapInfos") as? JsonArray ?: return "map list: ${if (result is Outcome.Failed) why(result) else "empty answer"}"
+        u.noMap = maps.isEmpty()
+        if (u.noMap) return null
+        val current = maps.firstOrNull { it.num("status") == 1 } ?: maps.singleOrNull() ?: return "map list: none marked in use"
+        val id = current.text("mapId") ?: return "map list: no number"
+        u.map.use(id)
+        u.map.rotation = current.num("angle") ?: 0
+        u.map.maps = maps.mapIndexed { i, it -> SavedMap(it.text("mapId").orEmpty(), it.text("name")?.ifBlank { null } ?: "Map ${i + 1}", it === current) }
+        val (drawn, content) = number(u, Topic.MAP, obj("mapId" to id, "fields" to listOf("mapData", "areas", "pos")))
+        content?.let { runCatching { numberedMap(u, it) } }
+        if (u.isOut) number(u, Topic.MAP, obj("mapId" to id, "fields" to listOf("mapTraceData"))).second?.let { runCatching { numberedMap(u, it) } }
+        else missed(u)
+        if (u.map.snapshot() != null) return null
+        return "map $id: ${if (drawn is Outcome.Failed) why(drawn) else if (content == null) "empty answer" else "couldn't be drawn"}"
+    }
+
+    private fun numberedMap(u: RobotUnit, d: JsonObject) {
+        (d["areas"] as? JsonArray)?.let { areas ->
+            u.roomNames = areas.mapNotNull { a -> a.num("id")?.let { it to (a.text("name")?.trim()?.ifEmpty { null } ?: "Room $it") } }.toMap()
+        }
+        (d["mapData"] as? JsonObject)?.let { runCatching { NumberedMap(it) }.getOrNull() }?.let { map ->
+            if (u.map.id == null) u.map.use(map.id)
+            if (map.id == u.map.id) u.map.whole(map, u.roomNames)
+            if (u.map.rooms.isNotEmpty()) u.has += Capability.Rooms else u.has -= Capability.Rooms
+        }
+        (d["mapTraceData"] as? JsonObject)?.let { t -> val steps = numberedTrace(t); u.map.traceId = t.text("traceId"); u.map.follow(t.num("start") ?: 0, steps) }
+        numberedPose(d["pos"])?.let { u.map.robot = it }
+    }
+
+    private suspend fun cleanNumbered(u: RobotUnit, plan: CleanPlan): Outcome {
+        val have = u.state.settings
+        for (step in listOfNotNull(plan.suction?.takeIf { it != have.suction }?.let(Change::SetSuction), plan.water?.takeIf { it != have.water }?.let(Change::SetWater)))
+            changeNumbered(u, step).let { if (it is Outcome.Failed) return it }
+        val result = when (val what = plan.selection) {
+            Selection.WholeHome -> number(u, Topic.START, obj("cleanMode" to "smart", "cleanSwitch" to true)).first
+            is Selection.Rooms -> number(u, Topic.ROOMS, obj("cleanMode" to "area", "cleanSwitch" to true, "cleanValues" to what.ids)).first
+            else -> return unsupported
+        }
+        return settle(u, result) { u.isOut }
+    }
+
+    private suspend fun actNumbered(u: RobotUnit, action: Action): Outcome = when (action) {
+        Action.Pause -> settle(u, number(u, Topic.PAUSE, obj("pauseSwitch" to true)).first) { u.cleaning == Activity.Paused }
+        Action.Resume -> settle(u, number(u, Topic.RESUME, obj("pauseSwitch" to false)).first) { u.cleaning == Activity.Cleaning }
+        Action.Stop -> settle(u, number(u, Topic.STOP, obj("chargeSwitch" to false)).first) { !u.isOut }
+        Action.Dock -> settle(u, number(u, Topic.DOCK, obj("chargeSwitch" to true)).first) { u.cleaning == Activity.Returning || u.state.charging == true }
+        Action.Locate -> number(u, Topic.LOCATE, obj("seek" to true)).first
+        else -> unsupported
+    }
+
+    /** Gives the robot a few seconds to report the new state, so the buttons change with it. */
+    private suspend fun settle(u: RobotUnit, sent: Outcome, there: () -> Boolean): Outcome {
+        if (sent is Outcome.Failed) return sent
+        repeat(5) { if (there()) return Outcome.Done; delay(700); readStatus(u) }
+        return if (there()) Outcome.Done else Outcome.Failed(Outcome.Reason.NoReply, "")
+    }
+
+    private suspend fun changeNumbered(u: RobotUnit, change: Change): Outcome {
+        fun now() = u.state.settings
+        return when (change) {
+            is Change.SetSuction -> put(u, Topic.SUCTION, "fanMode" to fans.entries.first { it.value == change.v }.key) { now().suction == change.v }
+            is Change.SetWater -> put(u, Topic.WATER, "waterMode" to (flows.entries.firstOrNull { it.value == change.v }?.key ?: return unsupported)) { now().water == change.v }
+            is Change.SetVolume -> put(u, Topic.VOLUME, "volume" to change.v) { now().volume == change.v }
+            is Change.SetChildLock -> put(u, Topic.CHILD_LOCK, "childLock" to change.on) { now().childLock == change.on }
+            is Change.SetContinuousCleaning -> put(u, Topic.RESUME_AFTER_CHARGE, "breakCleanSwitch" to change.on) { now().continuousCleaning == change.on }
+            is Change.SetCarpetBoost -> put(u, Topic.CARPET, "autoBoost" to change.on) { now().carpetBoost == change.on }
+            is Change.SetDoNotDisturb -> put(u, Topic.QUIET, "disturbSwitch" to change.v.enabled) { now().doNotDisturb?.enabled == change.v.enabled }
+            is Change.ResetConsumable -> put(u, Topic.RESET_PART, "resetConsumable" to (numberedParts[change.part] ?: return unsupported)) { u.state.consumables.any { it.part == change.part && it.percentLeft > 95 } }
+            else -> unsupported
+        }
+    }
+
+    private suspend fun put(u: RobotUnit, topic: String, field: Pair<String, Any>, confirmed: () -> Boolean): Outcome {
+        number(u, topic, obj(field)).first.let { if (it is Outcome.Failed) return it }
+        repeat(3) { attempt -> if (attempt > 0) delay(700); readStatus(u).let { if (it is Outcome.Failed) return it }; if (confirmed()) return Outcome.Done }
+        return Outcome.Failed(Outcome.Reason.Rejected, "it kept its previous setting.")
+    }
+
+    private suspend fun apply(u: RobotUnit, change: Change): Outcome {
+        fun flag(on: Boolean) = obj("enable" to if (on) 1 else 0)
+        fun lock(on: Boolean) = obj("on" to if (on) 1 else 0)
+        return when (change) {
+            is Change.SetSuction -> set(u, "Speed", obj("speed" to suctions.entries.first { it.value == change.v }.key)) { it.suction == change.v }
+            is Change.SetWater -> set(u, "WaterInfo", obj("amount" to change.v.ordinal + 1)) { it.water == change.v }
+            is Change.SetWorkMode -> set(u, "WorkMode", obj("mode" to change.v.ordinal)) { it.workMode == change.v }
+            is Change.SetDepth -> set(u, "CustomAreaMode", obj("sweepMode" to depths.entries.first { it.value == change.v }.key)) { it.depth == change.v }
+            is Change.SetPasses -> set(u, "CleanCount", obj("count" to change.v)) { it.passes == change.v }
+            is Change.SetEdgeDeepClean -> set(u, "BorderSpin", obj("enable" to if (change.on) 1 else 0, "type" to 1)) { it.edgeDeepClean == change.on }
+            is Change.SetRoomPreferences -> set(u, "CleanPreference", flag(change.on)) { it.roomPreferences == change.on }
+            is Change.SetContinuousCleaning -> set(u, "BreakPoint", flag(change.on)) { it.continuousCleaning == change.on }
+            is Change.SetCarpetBoost -> set(u, "CarpertPressure", flag(change.on)) { it.carpetBoost == change.on }
+            is Change.SetObstacleDetection -> set(u, "TrueDetect", flag(change.on)) { it.obstacleDetection == change.on }
+            is Change.SetChildLock -> set(u, "ChildLock", lock(change.on)) { it.childLock == change.on }
+            is Change.SetVoiceAssistant -> set(u, "VoiceAssistantState", flag(change.on)) { it.voiceAssistant == change.on }
+            is Change.SetVoiceReports -> set(u, "VoiceSimple", lock(change.on)) { it.voiceReports == change.on }
+            is Change.SetAutoUpdate -> set(u, "Ota", obj("autoSwitch" to if (change.on) 1 else 0)) { it.autoUpdate == change.on }
+            is Change.SetVolume -> set(u, "Volume", obj("volume" to change.v)) { it.volume == change.v }
+            is Change.SetAutoEmpty -> set(u, "AutoEmpty", flag(change.on)) { it.autoEmpty == change.on }
+            is Change.SetWashInterval -> set(u, "WashInfo", obj("interval" to change.minutes)) { it.washIntervalMinutes == change.minutes }
+            is Change.SetDryingHours -> set(u, "DryingDuration", obj("duration" to if (minutes[u.device.did] == true) change.hours * 60 else change.hours)) { it.dryingHours == change.hours }
+            is Change.SetDoNotDisturb -> set(u, "Block", obj("enable" to if (change.v.enabled) 1 else 0, "start" to change.v.start, "end" to change.v.end)) { it.doNotDisturb == change.v }
+            is Change.ResetConsumable -> send(u, "resetLifeSpan", obj("type" to partNames.getValue(change.part))).also { probes.filter { p -> p.name == "getLifeSpan" }.forEach { p -> ask(u, p) } }
+            is Change.UseMap -> savedMaps(u, "setMajorMap", obj("mid" to change.mapId)) { maps -> maps.any { it.active && it.id == change.mapId } }
+            is Change.RenameMap -> savedMaps(u, "setCachedMapInfo", obj("act" to "mod", "mid" to change.mapId, "name" to change.name)) { maps -> maps.any { it.id == change.mapId && it.name == change.name } }
+            is Change.DeleteMap -> if (u.map.id == change.mapId) Outcome.Failed(Outcome.Reason.Rejected, "that map is in use. Switch to another one first.")
+                else savedMaps(u, "setCachedMapInfo", obj("act" to "del", "mid" to change.mapId)) { maps -> maps.none { it.id == change.mapId } }
+            is Change.ReplaceMap -> savedMaps(u, "setCachedMapInfo", obj("act" to "replace", "mid" to change.temporaryId, "reMid" to change.oldId)) { maps -> maps.none { it.id == change.oldId || it.temporary } }
+            is Change.SetMultiMap -> set(u, "MultiMapState", obj("enable" to if (change.on) 1 else 0)) { it.multiMap == change.on }
+            is Change.AddBoundary -> {
+                val map = u.map.id ?: return Outcome.Failed(Outcome.Reason.Rejected, "no map")
+                val before = u.map.boundaries().size
+                val value = change.points.joinToString(",", "[", "]") { "${it.x.roundToInt()},${it.y.roundToInt()}" }
+                boundaries(u, map, change.kind, obj("act" to "add", "mid" to map, "type" to change.kind.wire, "value" to value)) { u.map.boundaries().size > before }
+            }
+            is Change.RemoveBoundary -> {
+                val map = u.map.id ?: return Outcome.Failed(Outcome.Reason.Rejected, "no map")
+                val b = change.boundary
+                boundaries(u, map, b.kind, obj("act" to "del", "mid" to map, "mssid" to b.id.toString(), "type" to b.kind.wire)) { u.map.boundaries().none { it.kind == b.kind && it.id == b.id } }
+            }
+            is Change.SaveSchedule -> saveSchedule(u, change.schedule)
+            is Change.DeleteSchedule -> {
+                val raw = u.rawSchedules[change.id] ?: return Outcome.Failed(Outcome.Reason.Rejected, "that schedule no longer exists.")
+                schedule(u, JsonObject(raw + ("act" to JsonPrimitive("del")))) { change.id !in u.rawSchedules }
+            }
+            is Change.MergeRooms -> rooms(u, { map -> listOf("setMapSet" to obj("act" to "merge", "mid" to map, "msid" to u.roomSet, "type" to "ar", "subsets" to change.ids.map { obj("mssid" to it.toString()) })) }) { before ->
+                u.map.rooms.size < before.size
+            }
+            is Change.RenameRoom -> rooms(u, { map -> room(u, map, change.id, "act" to "rename", "name" to change.name, "subtype" to "0") }) { u.map.rooms[change.id]?.name == change.name }
+            is Change.SplitRoom -> rooms(u, { map ->
+                room(u, map, change.id, "act" to "divide", "value" to listOf(change.from, change.to).joinToString(";") { "${it.x.roundToInt()},${it.y.roundToInt()}" })
+            }) { before -> u.map.rooms.size > before.size }
+        }
+    }
+
+    private suspend fun set(u: RobotUnit, topic: String, args: JsonObject, confirmed: (Settings) -> Boolean): Outcome {
+        send(u, "set$topic", args).let { if (it is Outcome.Failed) return it }
+        repeat(3) { attempt ->
+            if (attempt > 0) delay(600)
+            val read = send(u, "get$topic", null)
+            if (read is Outcome.Done && confirmed(u.state.settings)) return Outcome.Done
+            if (read is Outcome.Failed && attempt == 2) return read
+        }
+        return Outcome.Failed(Outcome.Reason.Rejected, "it kept its previous setting.")
+    }
+
+    /** Newer robots take a list of edits, older ones a single edit. Both spellings are in the official app. */
+    private fun room(u: RobotUnit, map: String, id: Int, vararg edit: Pair<String, Any?>): List<Pair<String, JsonObject>> {
+        val one = obj("mid" to map, "msid" to u.roomSet, "mssid" to id.toString(), "type" to "ar", *edit)
+        return listOf("setMapSet_V2" to obj("mid" to map, "subsets" to listOf(one)), "setMapSubSet" to one)
+    }
+
+    private suspend fun rooms(u: RobotUnit, commands: (String) -> List<Pair<String, JsonObject>>, confirmed: (Map<Int, RoomArea>) -> Boolean): Outcome {
+        val map = u.map.id ?: return Outcome.Failed(Outcome.Reason.Rejected, "no map")
+        val before = u.map.rooms.toMap()
+        var result: Outcome = unsupported
+        for ((name, args) in commands(map)) {
+            result = send(u, name, args)
+            if ((result as? Outcome.Failed)?.reason != Outcome.Reason.Unsupported) break
+        }
+        if (result is Outcome.Failed) return result
+        repeat(12) {
+            send(u, "getMapSet", obj("mid" to map, "type" to "ar"))
+            delay(600)
+            if (confirmed(before)) return Outcome.Done
+        }
+        return Outcome.Failed(Outcome.Reason.Rejected, "the rooms didn't change.")
+    }
+
+    private suspend fun saveSchedule(u: RobotUnit, s: Schedule): Outcome {
+        val old = u.rawSchedules[s.id]
+        val sid = s.id.ifEmpty { "${clock()}${Random.nextInt(10)}" }
+        val whole = ((old?.get("content") as? JsonObject).text("jsonStr"))?.let { runCatching { json.parseToJsonElement(it) as JsonObject }.getOrNull() } ?: JsonObject(emptyMap())
+        val before = if (u.newSchedules) whole["content"] as? JsonObject ?: JsonObject(emptyMap()) else whole
+        val list = if (u.newSchedules) "value" else "content"
+        // Schedules of a kind this app does not know, such as a patrol, keep their content untouched.
+        val known = before.text("type") in listOf(null, "auto", "spotArea")
+        val what = if (!known) before else if (s.roomIds.isEmpty()) JsonObject(before - list - "areaName" - "subtype" + ("type" to JsonPrimitive("auto")))
+            else JsonObject(before - "areaName" + mapOf("type" to JsonPrimitive("spotArea"), list to JsonPrimitive(s.roomIds.joinToString(","))))
+        val name = (old?.get("content") as? JsonObject).text("name") ?: "clean"
+        val base = old ?: obj("index" to 0, "trigger" to "app", "state" to 0, "mid" to u.map.id.orEmpty())
+        val body = JsonObject(base + obj(
+            "act" to if (old == null) "add" else "mod", "sid" to sid, "enable" to if (s.enabled) 1 else 0, "hour" to s.hour, "minute" to s.minute,
+            "repeat" to (0..6).joinToString("") { if (s.days.getOrElse((it + 6) % 7) { false }) "1" else "0" },
+            "content" to obj("name" to name, "jsonStr" to (if (u.newSchedules) JsonObject(whole + ("content" to what)) else what).toString()),
+        ))
+        return schedule(u, body) { u.state.schedules.any { it.copy(id = "", mapId = null) == s.copy(id = "", mapId = null) } }
+    }
+
+    private suspend fun schedule(u: RobotUnit, body: JsonObject, confirmed: () -> Boolean): Outcome {
+        send(u, if (u.newSchedules) "setSched_V2" else "setSched", body).let { if (it is Outcome.Failed) return it }
+        repeat(4) {
+            delay(400)
+            askSchedules(u)
+            if (confirmed()) return Outcome.Done
+        }
+        return Outcome.Failed(Outcome.Reason.Rejected, "the schedule didn't change.")
+    }
+
+    private suspend fun boundaries(u: RobotUnit, map: String, kind: BoundaryKind, args: JsonObject, confirmed: () -> Boolean): Outcome {
+        send(u, "setMapSubSet", args).let { if (it is Outcome.Failed) return it }
+        repeat(10) {
+            send(u, "getMapSet", obj("mid" to map, "type" to kind.wire))
+            delay(400)
+            if (confirmed()) return Outcome.Done
+        }
+        return Outcome.Failed(Outcome.Reason.Rejected, "the map didn't change.")
+    }
+
+    override suspend fun history(robot: RobotId): Result<List<CleaningRecord>> = on {
+        val u = units[robot.did] ?: return@on Result.failure(IOException("Unknown robot"))
+        val kept = withContext(Dispatchers.IO) { cleans?.list(robot.did) }.orEmpty()
+        val told = try { Result.success(told(u)) } catch (e: IOException) { Result.failure(e) } catch (e: LoginRefused) { Result.failure(e) }
+        // Nobody has found where Ecovacs keeps a NEO 2.0's history, so a refusal there says nothing.
+        if (told.isFailure && kept.isEmpty() && (!u.numbered || !online)) return@on told
+        // The same clean from both sides: this phone's copy has the map, Ecovacs' knows whether it finished.
+        val theirs = told.getOrDefault(emptyList()).toMutableList()
+        val mine = kept.map { k ->
+            val same = theirs.firstOrNull { k.exact && it.startedAt < k.startedAt + k.seconds * 1000L + SLACK && k.startedAt < it.startedAt + it.seconds * 1000L + SLACK } ?: return@map k
+            theirs -= same
+            k.copy(finished = same.finished, seconds = max(k.seconds, same.seconds), areaM2 = max(k.areaM2, same.areaM2))
+        }
+        Result.success((mine + theirs).sortedByDescending { it.startedAt })
+    }
+
+    private suspend fun told(u: RobotUnit): List<CleaningRecord> {
+        val who = token()
+        val services: List<suspend () -> JsonObject> = listOf({ cloud!!.results(who, u.device) }, { cloud!!.logs(who, u.device) })
+        var problem: IOException? = null
+        for (service in if (u.v2 || u.numbered || u.device.clazz == T20) services else services.reversed()) {
+            val r = try { service() } catch (e: IOException) { problem = problem ?: e; continue }
+            val list = listOf("logs", "log", "data").firstNotNullOfOrNull { r[it] as? JsonArray } ?: run { problem = problem ?: IOException("No history in reply"); null } ?: continue
+            if (list.isNotEmpty()) return list.mapNotNull { e ->
+                val at = e.text("ts")?.toLongOrNull() ?: return@mapNotNull null
+                CleaningRecord(e.text("id") ?: at.toString(), at * 1000, e.num("last") ?: 0, e.num("area") ?: 0, e.text("imageUrl")?.ifBlank { null }, e.num("stopReason")?.let { it != 2 })
+            }.distinctBy { it.id }
+            problem = null
+            break
+        }
+        problem?.let { throw it }
+        return emptyList()
+    }
+
+    private suspend fun <T> on(work: suspend CoroutineScope.() -> T): T = withContext(scope.coroutineContext.minusKey(kotlinx.coroutines.Job), work)
+    private suspend fun with(id: RobotId, work: suspend (RobotUnit) -> Outcome): Outcome = on {
+        if (saved == null) Outcome.Failed(Outcome.Reason.NotSignedIn, "")
+        else if (!online) Outcome.Failed(Outcome.Reason.NoNetwork, "")
+        else units[id.did]?.let { work(it) } ?: Outcome.Failed(Outcome.Reason.RobotOffline, "")
+    }
+}
+
+private val unsupported = Outcome.Failed(Outcome.Reason.Unsupported, "")
+/** 0 and 1 are in the official app's own code; 2 comes from ioBroker.ecovacs-deebot, for the T20 and X2. */
+private val depths = mapOf(0 to Depth.Standard, 1 to Depth.Deep, 2 to Depth.Quick)
+private val suctions = mapOf(1000 to Suction.Quiet, 0 to Suction.Standard, 1 to Suction.Max, 2 to Suction.MaxPlus)
+private val partNames = mapOf(Part.MainBrush to "brush", Part.SideBrush to "sideBrush", Part.Filter to "heap", Part.MopPads to "roundMop", Part.DustBag to "dustBag", Part.UnitCare to "unitCare")
+private val roomNames = listOf(null, "Living room", "Dining room", "Bedroom", "Study", "Kitchen", "Bathroom", "Laundry", "Lounge", "Storeroom", "Kids room", "Sunroom", "Corridor", "Balcony", "Gym")
+private val BoundaryKind.wire get() = if (this == BoundaryKind.NoGo) "vw" else "mw"
+private fun v2(act: String, type: String, content: JsonObject = obj("count" to 1, "donotClean" to "")) =
+    obj("act" to act, "content" to JsonObject(content + ("type" to JsonPrimitive(type))), "mode" to "", "router" to "plan")

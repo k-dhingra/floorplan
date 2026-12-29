@@ -1,0 +1,14 @@
+.gradle/
+build/
+local.properties
+reference/
+.idea/
+*.apk
+*.jks
+*.keystore
+.kotlin/
+node_modules/
+artifacts/
+lanes/
+docs/BRIEF.md
+__pycache__/

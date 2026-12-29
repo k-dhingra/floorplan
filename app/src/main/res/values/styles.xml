@@ -1,0 +1,8 @@
+<resources>
+    <color name="paper">#CDDADC</color>
+    <color name="main">#0B5563</color>
+    <style name="Theme.Floorplan" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/paper</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

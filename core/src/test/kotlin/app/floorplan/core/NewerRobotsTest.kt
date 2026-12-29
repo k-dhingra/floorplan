@@ -1,0 +1,150 @@
+package app.floorplan.core
+
+import kotlin.test.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+
+/** What the T20 and N20 only understand in its newer form. Needs fakecloud/server.py and -Dfake=true. */
+class NewerRobotsTest {
+    private fun control(path: String) = java.net.URI("http://127.0.0.1:8009/$path").toURL().readText()
+
+    private fun with(housekeeper: String, work: suspend (EcovacsService) -> Unit) = runBlocking {
+        if (System.getProperty("fake") != "true") return@runBlocking
+        control("reset"); control("add-n20/$housekeeper")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val web = "http://127.0.0.1:8007"
+        var kept: SavedLogin? = null
+        val store = object : CredentialStore {
+            override suspend fun load() = kept
+            override suspend fun save(login: SavedLogin?) { kept = login }
+            override suspend fun deviceId() = "0123456789abcdef0123456789abcdef"
+        }
+        val service = EcovacsService(store, { Endpoints(web, web, web, "$web/api", "$web/api/appsvr/service/list", "127.0.0.1", 1883, false) }, scope)
+        service.start(); service.signIn("test@example.com", "robots", "AU"); service.verify("123456")
+        withTimeout(30_000) { service.robots.first { list -> list.size == 3 && list.all { it.asked } } }
+        try { work(service) } finally { service.signOut(); scope.cancel() }
+    }
+    private fun EcovacsService.named(name: String) = robots.value.first { it.name == name }
+
+    @Test fun everyRobotShowsAndEditsItsSchedules() = with("yes") { service ->
+        for (name in listOf("T20 Omni", "Ozmo 920", "N20")) {
+            val id = service.named(name).id
+            fun now() = service.named(name).state.schedules
+            assertTrue(Capability.Schedules in service.named(name).capabilities, name)
+            assertEquals(listOf(0, 3), now().first { it.id == "1" }.roomIds, name)
+            assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(Schedule("", true, 7, 15, List(7) { it < 5 }, listOf(1, 2)))), name)
+            val added = now().first { it.hour == 7 }; assertEquals(listOf(1, 2), added.roomIds, name)
+            assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(added.copy(minute = 45, roomIds = emptyList()))), name)
+            assertEquals(added.copy(minute = 45, roomIds = emptyList()), now().first { it.id == added.id }, name)
+            assertEquals(Outcome.Done, service.change(id, Change.DeleteSchedule(added.id)), name)
+            assertEquals(2, now().size, name)
+        }
+    }
+
+    @Test fun offersOnlyWhatTheHardwareHas() = with("yes") { service ->
+        val station = setOf(Capability.EmptyDustbin, Capability.AutoEmpty, Capability.WashMop, Capability.DryMop, Capability.DryingDuration, Capability.WashInterval)
+        val n20 = service.named("N20"); println("N20: ${n20.capabilities}")
+        assertEquals(emptySet(), n20.capabilities intersect (station + setOf(Capability.ObstacleDetection, Capability.VoiceAssistant, Capability.EdgeDeepClean, Capability.WorkMode)))
+        assertTrue(n20.capabilities.containsAll(setOf(Capability.Suction, Capability.Water, Capability.CarpetBoost, Capability.ChildLock, Capability.Volume, Capability.ContinuousCleaning, Capability.Schedules)))
+        assertFalse(n20.state.consumables.any { it.part == Part.DustBag })
+        assertIs<Outcome.Failed>(service.act(n20.id, Action.WashMop))
+        assertTrue(service.named("T20 Omni").capabilities.containsAll(station + setOf(Capability.ObstacleDetection, Capability.VoiceAssistant, Capability.EdgeDeepClean, Capability.WorkMode)))
+        assertEquals(emptySet(), service.named("Ozmo 920").capabilities intersect station)
+    }
+
+    private suspend fun until(what: String, check: () -> Boolean) = withTimeoutOrNull(20_000) { while (!check()) delay(100); true } ?: fail(what)
+    private fun Robot.home() = state.activity == Activity.Charging || state.activity == Activity.Docked
+
+    @Test fun quickMapKeepsTheOldMapAndAddsOne() {
+        for (name in listOf("T20 Omni", "N20")) with("yes") { service ->
+            val id = service.named(name).id
+            fun maps() = service.named(name).state.maps
+            val before = maps().map { it.id }
+            assertTrue(Capability.QuickMap in service.named(name).capabilities, name)
+            assertEquals(false, service.named(name).state.settings.multiMap, name)
+            assertEquals(Outcome.Done, service.act(id, Action.QuickMap), name)
+            assertTrue(service.named(name).state.mapping, name)
+            assertEquals(true, service.named(name).state.settings.multiMap, name)
+            control("speed/400")
+            until("$name: no new map") { maps().size == before.size + 1 && maps().any { it.active && it.id !in before } }
+            assertTrue(maps().map { it.id }.containsAll(before), name)
+            val new = maps().first { it.active }
+            until("$name: still out") { service.named(name).home() }
+            assertFalse(service.named(name).state.mapping, name)
+            assertEquals(Outcome.Done, service.change(id, Change.RenameMap(new.id, "Granny flat")), name)
+            assertEquals("Granny flat", maps().first { it.id == new.id }.name)
+            assertEquals(Outcome.Done, service.change(id, Change.UseMap(before[0])), name)
+            assertEquals(before[0], maps().first { it.active }.id, name)
+            assertEquals(Outcome.Done, service.change(id, Change.DeleteMap(new.id)), name)
+            assertEquals(before, maps().map { it.id }, name)
+        }
+    }
+
+    @Test fun quickMapNeverRisksAMap() = with("yes") { service ->
+        control("refuse-multi/t20-0001")
+        assertIs<Outcome.Failed>(service.act(service.named("T20 Omni").id, Action.QuickMap))
+        assertFalse(control("log").contains("quickBuilding"), "sent although the old map could be lost")
+    }
+
+    @Test fun aFourthMapReplacesOnlyTheOneChosen() = with("yes") { service ->
+        val id = service.named("T20 Omni").id
+        fun maps() = service.named("T20 Omni").state.maps
+        control("speed/400")
+        repeat(2) { n ->
+            assertEquals(Outcome.Done, service.act(id, Action.QuickMap))
+            until("map ${n + 3}") { maps().size == n + 3 && service.named("T20 Omni").home() }
+        }
+        val (kept, doomed) = maps(); val extra = maps().single { it.temporary }
+        assertEquals(Outcome.Done, service.change(id, Change.ReplaceMap(extra.id, doomed.id)))
+        assertEquals(setOf(kept.id, extra.id), maps().map { it.id }.toSet() intersect setOf(kept.id, doomed.id, extra.id))
+        assertEquals(3, maps().size); assertTrue(maps().none { it.temporary })
+    }
+
+    @Test fun aRobotThatCannotQuickMapSaysSo() {
+        for (how in listOf("no", "ignored", "ordinary")) with(how) { service ->
+            val id = service.named("N20").id; val before = service.named("N20").state.maps
+            val result = service.act(id, Action.QuickMap)
+            println("quick map, $how: $result"); assertIs<Outcome.Failed>(result, how)
+            assertFalse(Capability.QuickMap in service.named("N20").capabilities, how)
+            until("$how: left cleaning") { service.named("N20").state.activity != Activity.Cleaning }
+            assertEquals(before, service.named("N20").state.maps, how)
+        }
+        with("yes") { service -> assertFalse(Capability.QuickMap in service.named("Ozmo 920").capabilities) }
+    }
+
+    @Test fun aFirstMapNeedsNoSecondFloor() = with("yes") { service ->
+        control("no-maps/n20-0001"); val id = service.named("N20").id; service.refresh(id)
+        assertEquals(emptyList(), service.named("N20").state.maps)
+        assertEquals(Outcome.Done, service.act(id, Action.QuickMap))
+        assertEquals(false, service.named("N20").state.settings.multiMap)
+    }
+
+    @Test fun schedulesRememberTheirFloor() = with("yes") { service ->
+        val id = service.named("T20 Omni").id
+        fun now() = service.named("T20 Omni").state
+        val ground = now().maps.first { it.active }.id; val up = now().maps.first { !it.active }.id
+        val old = now().schedules.first { it.id == "1" }; assertEquals(ground, old.mapId)
+        assertEquals(Outcome.Done, service.change(id, Change.UseMap(up)))
+        assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(old.copy(enabled = false))))
+        assertEquals(ground, now().schedules.first { it.id == "1" }.mapId)
+        assertEquals(Outcome.Done, service.change(id, Change.SaveSchedule(Schedule("", true, 6, 5, List(7) { true }, listOf(2)))))
+        assertEquals(up, now().schedules.first { it.hour == 6 }.mapId)
+    }
+
+    @Test fun housekeeperRunsOnTheN20() = with("yes") { service ->
+        val n = service.named("N20"); assertTrue(Capability.Housekeeper in n.capabilities)
+        assertFalse(Capability.Housekeeper in service.named("Ozmo 920").capabilities)
+        assertEquals(Outcome.Done, service.clean(n.id, CleanPlan(Selection.Housekeeper)))
+        assertEquals(Activity.Cleaning, service.named("N20").state.activity)
+    }
+
+    @Test fun anN20WithoutHousekeeperSaysSo() {
+        for (how in listOf("no", "ignored", "ordinary")) with(how) { service ->
+            val result = service.clean(service.named("N20").id, CleanPlan(Selection.Housekeeper))
+            println("$how: $result"); assertIs<Outcome.Failed>(result, how)
+            // It isn't offered again after the robot has shown it can't.
+            service.refresh(service.named("N20").id)
+            assertFalse(Capability.Housekeeper in service.named("N20").capabilities, how)
+        }
+    }
+}

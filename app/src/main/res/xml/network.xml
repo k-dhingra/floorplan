@@ -1,0 +1,5 @@
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- A robot in setup mode only speaks plain HTTP, on its own hotspot. -->
+    <domain-config cleartextTrafficPermitted="true"><domain includeSubdomains="false">192.168.0.1</domain></domain-config>
+</network-security-config>
