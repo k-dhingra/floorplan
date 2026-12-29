@@ -55,7 +55,7 @@ class OfficialExtrasTest {
 
     @Test fun scenariosAreFoundWhereverTheRobotPutsThem() = with { service ->
         val missed = mutableListOf<String>()
-        for ((did, robot) in listOf("n20-0001" to "N20", "t20-0001" to "T20 Omni")) for (style in listOf("older-type", "flat", "no-content", "bare")) {
+        for ((did, robot) in listOf("n20-0001" to "N20", "t20-0001" to "T20 Omni")) for (style in listOf("hang-type", "quiet-type", "older-type", "flat", "no-content", "bare")) {
             val r = service.named(robot); val map = r.state.maps.first { it.active }.id
             control("scene-style/$did/none"); service.readScenarios(r.id); assertEquals(emptyList(), service.named(robot).state.scenarios)
             control("scene-style/$did/$style"); service.readScenarios(r.id); val s = service.named(robot).state
@@ -85,6 +85,16 @@ class OfficialExtrasTest {
         control("scene-style/t20-0001/usual"); val n = count("getQuickCommand"); service.readScenarios(t); assertEquals(n + 1, count("getQuickCommand"))
     }
 
+    /** A real T20 said nothing to the first way of asking, and this app's own question came back looking like another app's. */
+    @Test fun silenceIsNotTheEndAndOwnQuestionsAreNotOthers() = with { service ->
+        until("no live updates") { count("mqtt-connect") > 0 }; delay(1_000)
+        val t = service.named("T20 Omni").id
+        control("scene-style/t20-0001/silent"); service.readScenarios(t); val s = service.named("T20 Omni").state
+        assertEquals(3, s.scenariosRaw!!.lines().size, s.scenariosRaw); assertTrue(s.scenariosRaw!!.lines().all { "500" in it }, s.scenariosRaw)
+        assertNotNull(s.scenariosUnread); assertEquals(Reach.Online, s.reach)
+        delay(1_000); assertNull(service.named("T20 Omni").state.scenariosHeard)
+    }
+
     /** What ECOVACS HOME sends for a new scenario has never been published whole, so it is kept word for word when it passes by. */
     @Test fun learnsFromWhatEcovacsHomeSends() = with { service ->
         fun home(command: String, data: String) = control("robot/t20-0001/other-phone/$command/" + java.net.URLEncoder.encode(data, "UTF-8").replace("+", "%20"))
@@ -96,7 +106,7 @@ class OfficialExtrasTest {
         assertFalse("t20-0001" in now().scenariosHeard!!, "a device id in text meant for sharing")
         // Asked in a way this app doesn't know, the robot does list them. From then on this app asks that way too.
         home("getQuickCommand", """{"type":"1,2,3"}"""); until("not learnt") { now().scenarios.any { it.name == "Weeknight" } }
-        assertEquals("1,2,3", last("getQuickCommand").text("type")); assertFalse("home sent getBattery" in now().scenariosHeard!!)
+        assertEquals("1,2,3", last("getQuickCommand").text("type")); assertFalse("app sent getBattery" in now().scenariosHeard!!)
     }
 
     private val two = listOf(Zone(1600f, 2000f, 2600f, 1000f), Zone(5400f, 3000f, 6400f, 2000f))

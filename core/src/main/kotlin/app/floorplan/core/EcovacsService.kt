@@ -532,22 +532,21 @@ class EcovacsService(
     /**
      * Asks in every known way until one finds something for the map in use. ECOVACS HOME asks for types 1, 2 and 4 (seen with a T50 and a T90),
      * used to ask for 1 and 2 (seen with an X2), and its camera page gives no type. No T20 has been seen answering. A robot may say OK
-     * to a type it doesn't know and list nothing, so an empty answer is no reason to stop.
+     * to a type it doesn't know and list nothing, or say nothing at all as a T20 did to 1, 2 and 4, so neither is a reason to stop.
      */
     private suspend fun askScenarios(u: RobotUnit): Outcome {
         val found = LinkedHashMap<String, Pair<Scenario, Boolean>>(); val log = mutableListOf<String>(); val failed = mutableListOf<Outcome.Failed>(); var answered = false
         fun add(data: JsonElement?) = scenariosIn(data).forEach { if (found[it.first.id]?.second != true) found[it.first.id] = it }
         fun enough() = found.values.any { (s, runs) -> runs && (s.mapId == null || u.map.id == null || s.mapId == u.map.id) }
         for (form in u.sceneForms.toList()) {
-            var body: JsonElement? = null
-            suspend fun once() = send(u, "getQuickCommand", form) { body = (it["resp"] as? JsonObject)?.get("body") ?: it }
-            var result = once()
-            // Worth a second try only while nothing has been answered: silence after an answer is about the question.
-            if (!answered && (result as? Outcome.Failed)?.reason == Outcome.Reason.NoReply) result = once()
-            log += "asked ${form ?: "without a type"}: ${body ?: why(result)}"
-            if (result is Outcome.Done) { answered = true; add((body as? JsonObject)?.get("data")) } else failed += result as Outcome.Failed
-            // Asking differently won't help a robot that doesn't answer at all.
-            if (enough() || result is Outcome.Failed && result.reason != Outcome.Reason.Rejected && result.reason != Outcome.Reason.Unsupported) break
+            var body: JsonElement? = null; var fault: IOException? = null
+            val result = withTimeoutOrNull(12_000) { send(u, "getQuickCommand", form, { fault = it }) { body = (it["resp"] as? JsonObject)?.get("body") ?: it } } ?: Outcome.Failed(Outcome.Reason.NoReply, "")
+            val silent = (result as? Outcome.Failed)?.reason == Outcome.Reason.NoReply
+            log += "asked ${form ?: "without a type"}: ${body ?: fault?.let { "${it.javaClass.simpleName}, ${it.message}" } ?: if (silent) "no answer in 12 seconds" else why(result)}"
+            if (result is Outcome.Done) { answered = true; add((body as? JsonObject)?.get("data")) } else failed += if (silent) Outcome.Failed(Outcome.Reason.NoReply, "it didn't answer") else result as Outcome.Failed
+            if (enough()) { u.sceneForms.remove(form); u.sceneForms.add(0, form) } // Asked first from now on.
+            // Asking differently won't help when nothing can reach the robot.
+            if (enough() || result is Outcome.Failed && result.reason in listOf(Outcome.Reason.RobotOffline, Outcome.Reason.NoNetwork, Outcome.Reason.NotSignedIn)) break
         }
         if (!enough()) u.sceneTold?.takeIf { clock() - it.first < 600_000 }?.let { add(it.second); if (enough()) answered = true }
         val result = if (answered) Outcome.Done else failed.firstOrNull { it.reason != Outcome.Reason.Unsupported } ?: failed.first()
@@ -573,7 +572,7 @@ class EcovacsService(
         if (!reply) {
             if (!about) return
             if (u.sceneTalk.size > 50) u.sceneTalk.clear()
-            u.sceneTalk += id; hear(u, "ECOVACS HOME sent $name", body?.get("data"))
+            u.sceneTalk += id; hear(u, "another app sent $name", body?.get("data"))
             if (name == "getQuickCommand") (body?.get("data") as? JsonObject).let { if (it !in u.sceneForms && u.sceneForms.size < 8) u.sceneForms += it }
         } else if (u.sceneTalk.remove(id)) {
             hear(u, "the robot answered $name", body)
@@ -637,9 +636,9 @@ class EcovacsService(
     }
 
     /** Sends one command, applies any data in the answer, and tracks whether the robot is reachable. */
-    private suspend fun send(u: RobotUnit, name: String, args: JsonElement?, onReply: ((JsonObject) -> Unit)? = null): Outcome {
+    private suspend fun send(u: RobotUnit, name: String, args: JsonElement?, onFault: ((IOException) -> Unit)? = null, onReply: ((JsonObject) -> Unit)? = null): Outcome {
         val reply = try { exchange(u, name, args).also { onReply?.invoke(it) } } catch (e: LoginRefused) { return Outcome.Failed(Outcome.Reason.NotSignedIn, "")
-        } catch (e: IOException) { return Outcome.Failed(if (online) Outcome.Reason.NoReply else Outcome.Reason.NoNetwork, "") }
+        } catch (e: IOException) { onFault?.invoke(e); return Outcome.Failed(if (online) Outcome.Reason.NoReply else Outcome.Reason.NoNetwork, "") }
         if (reply.text("ret") != "ok") {
             if (reply.num("errno") == 4200) { confirmOffline(u); return Outcome.Failed(Outcome.Reason.RobotOffline, "") }
             return Outcome.Failed(Outcome.Reason.NoReply, "")
@@ -700,8 +699,8 @@ class EcovacsService(
             publish()
         } else if (part.getOrNull(1) == "p2p" && part.size > 10) {
             // Another phone or the official app changed something: re-read it once the robot agrees.
-            // Our own commands are echoed too, and were already read back.
-            if (part[9] == "q") { if (part[5] != myId) units[part[6]]?.let { if (it.requests.size > 50) it.requests.clear(); it.requests[part[10]] = part[2]; overheard(it, part[10], part[2], message["body"] as? JsonObject, false) } }
+            // Our own commands are echoed too, and were already read back. Both kinds come from Ecovacs' server, so the sender doesn't tell them apart.
+            if (part[9] == "q") { if (part[5] != myId && cloud?.isOwn(message["header"] as? JsonObject) != true) units[part[6]]?.let { if (it.requests.size > 50) it.requests.clear(); it.requests[part[10]] = part[2]; overheard(it, part[10], part[2], message["body"] as? JsonObject, false) } }
             else units[part[3]]?.let { u ->
                 val name = u.requests.remove(part[10]) ?: return
                 heard(u, message); overheard(u, part[10], name, message["body"] as? JsonObject, true); publish()

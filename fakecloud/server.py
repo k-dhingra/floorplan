@@ -169,6 +169,7 @@ class Bot:
         if self.scene_style == "refused": return 5, "bad format", None
         kind = (data or {}).get("type")
         # ASSUMED, all of these: no T20's answer has been seen. Each is a way it could keep a scenario out of sight.
+        if self.scene_style == "silent" or self.scene_style in ("quiet-type", "hang-type") and kind != "1,2": return None, "", None  # Says nothing at all. A real T20 did this to type 1,2,4; that it answers 1,2 is assumed.
         if self.scene_style == "older-type" and kind != "1,2": return self.ok([{"mid": self.home.map_id, "sort": "", "array": []}])  # Doesn't know type 4 and says so with an empty list.
         if self.scene_style == "bare": return (5, "bad format", None) if kind else self.ok({"mid": self.home.map_id, "sort": "", "array": [s for s in self.scenes if s["mid"] == self.home.map_id]})  # How the official app's camera page asks.
         if self.scene_style == "flat": return self.ok([s | {"qcid": int(s["qcid"]), "mid": int(s["mid"])} for s in self.scenes])
@@ -691,16 +692,18 @@ class Cloud:
         self.note(name, data, bot.did)
         if (body["toRes"], body["toType"]) != (bot.res, bot.clazz): return {"ret": "fail", "errno": 500, "error": "wrong address"}
         if not bot.online: return {"ret": "fail", "errno": 4200, "error": "endpoint offline"}
-        return {"ret": "ok", "id": "x", "resp": self.exchange(bot, name, body["payload"], body["auth"]["resource"])}
+        resp = self.exchange(bot, name, body["payload"], body["auth"]["resource"])
+        if not resp and bot.scene_style == "hang-type": time.sleep(20)  # The phone gives up before Ecovacs' server does.
+        return {"ret": "ok", "id": "x", "resp": resp} if resp else {"ret": "fail", "errno": 500, "error": "wait for response timed out"}
 
     def exchange(self, bot, name, payload, phone):
         code, message, answer = bot.run(name, payload.get("body", {}).get("data"))
         reply = {"header": bot.header(), "body": {"code": code, "msg": message} | ({"data": answer} if answer is not None else {})}
-        if not name.startswith("get") or phone == "other-phone":
-            # Everyone else signed in sees the exchange, as with two phones on one account.
-            there = f"{bot.did}/{bot.clazz}/{bot.res}"; rid = uuid.uuid4().hex[:4]
-            self.broker.publish(f"iot/p2p/{name}/{bot.owner}/ecouser/{phone}/{there}/q/{rid}/j", json.dumps(payload))
-            self.broker.publish(f"iot/p2p/{name}/{there}/{bot.owner}/ecouser/{phone}/p/{rid}/j", json.dumps(reply))
+        # Everyone signed in sees every exchange, the one who asked included. The sender is Ecovacs' server, never the phone (captures in client.py issues 492 and 1083).
+        there = f"{bot.did}/{bot.clazz}/{bot.res}"; rid = uuid.uuid4().hex[:4]; server = "HelperMQClientId-sts-ngiot-mqserver-eco0-4/ecosys/1234"
+        self.broker.publish(f"iot/p2p/{name}/{server}/{there}/q/{rid}/j", json.dumps(payload))
+        if code is None: return None
+        self.broker.publish(f"iot/p2p/{name}/{there}/{server}/p/{rid}/j", json.dumps(reply))
         return reply
 
     def control(self, path):

@@ -179,6 +179,8 @@ def starts_a_scenario_from_ecovacs_home():
 def says_why_there_are_no_scenarios():
     cloud(f"scene-style/{T20}/none"); aim(); tap("Scenario", exact=True); wait("The robot lists no scenarios", 20); shot("scenario-none"); assert find("Copy details")
     cloud(f"scene-style/{T20}/refused"); tap("Scenario", exact=True); wait("didn't list its scenarios", 20); shot("scenario-refused")
+    cloud(f"scene-style/{T20}/silent"); tap("Scenario", exact=True); wait("it didn't answer", 20); shot("scenario-silent"); assert find("Copy details")
+    cloud(f"scene-style/{T20}/hang-type"); tap("Scenario", exact=True); wait("Weeknight", 40)
     cloud(f"scene-style/{T20}/usual"); tap("Scenario", exact=True); wait("Weeknight", 20); tap("Whole home"); wait("Clean whole home")
     pick("Ozmo 920"); aim(); assert not find("Scenario", exact=True), words(); back(); pick("T20 Omni")
 

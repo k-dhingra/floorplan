@@ -266,8 +266,14 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         return call(Request.Builder().url(url).apply { signed(who, now).forEach { (k, v) -> header(k, v) } }.get().build())
     }
 
+    /** When each recent command was sent. The time goes with the command, so it tells this app's own from others' when they come back. */
+    private val sent = LinkedHashSet<Long>()
+    fun isOwn(header: JsonObject?): Boolean = header.text("ts")?.toDoubleOrNull()?.let { synchronized(sent) { Math.round(it * 1000) in sent } } == true
+
     private fun payload(args: JsonElement?) = buildJsonObject {
-        put("header", obj("pri" to "1", "ts" to clock() / 1000.0, "tzm" to 480, "ver" to "0.0.50"))
+        val now = clock()
+        synchronized(sent) { sent += now; if (sent.size > 500) sent.remove(sent.first()) }
+        put("header", obj("pri" to "1", "ts" to now / 1000.0, "tzm" to 480, "ver" to "0.0.50"))
         if (args != null) putJsonObject("body") { put("data", args) }
     }
 
