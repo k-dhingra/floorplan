@@ -82,6 +82,8 @@ interface RobotService {
     /** Removes the robot from this account. It must be paired again to come back. */
     suspend fun remove(robot: RobotId): Outcome
 
+    /** Everything known about the robots right now, for the debugging record. */
+    suspend fun snapshot(): String
     suspend fun refresh(robot: RobotId)
     /** The robot's settings are on screen. Reads them again unless that was done a moment ago. */
     fun onSettings(robot: RobotId)

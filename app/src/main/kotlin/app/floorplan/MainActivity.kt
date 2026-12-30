@@ -37,7 +37,8 @@ class MainActivity : ComponentActivity() {
         if (state == null) showOwner(intent)
     }
 
-    override fun onStart() { super.onStart(); floorplan.profiles.onForeground(); floorplan.updater.checkNowAndThen() }
+    override fun onStop() { super.onStop(); floorplan.debugging.log.note("app") { "left the screen" } }
+    override fun onStart() { super.onStart(); floorplan.debugging.log.note("app") { "on screen" }; floorplan.profiles.onForeground(); floorplan.updater.checkNowAndThen() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); showOwner(intent) }
     private fun showOwner(intent: Intent) { intent.getStringExtra(ROBOT)?.let(floorplan.profiles::showOwner) }

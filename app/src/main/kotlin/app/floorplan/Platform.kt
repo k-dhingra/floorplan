@@ -38,20 +38,24 @@ class FloorplanApp : Application() {
         private set
     lateinit var savedCleans: SavedCleans
         private set
+    lateinit var debugging: Debugging
+        private set
 
     override fun onCreate() {
         super.onCreate()
+        debugging = Debugging(this)
         savedCleans = SavedCleans(this)
         updater = AppUpdater(this, scope)
-        profiles = Profiles(this, ::endpoints, scope)
+        profiles = Profiles(this, ::endpoints, scope, debugging.log)
         val manager = getSystemService(ConnectivityManager::class.java)
         manager.registerNetworkCallback(
             NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
             object : ConnectivityManager.NetworkCallback() {
                 private val up = mutableSetOf<Network>()
-                override fun onAvailable(network: Network) { synchronized(up) { up += network }; profiles.onNetwork(true) }
+                override fun onAvailable(network: Network) { synchronized(up) { up += network }; debugging.log.note("phone") { "network $network available" }; profiles.onNetwork(true) }
                 override fun onLost(network: Network) {
                     val any = synchronized(up) { up -= network; up.isNotEmpty() }
+                    debugging.log.note("phone") { "network $network lost, ${if (any) "another is up" else "none left"}" }
                     profiles.onNetwork(any)
                 }
             },

@@ -15,8 +15,8 @@ android {
         applicationId = "app.floorplan"
         minSdk = 28
         targetSdk = 37
-        versionCode = 26
-        versionName = "0.15.4"
+        versionCode = 27
+        versionName = "0.16.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }

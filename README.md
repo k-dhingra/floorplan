@@ -33,6 +33,12 @@ The simulator proves what the app sends and how it reacts. It does not prove how
 
 The simulated robot hotspot needs `pip install cryptography`. Pairing against all five setup variants: `gradlew :core:test -Dfake=true`.
 
+## Debugging mode
+
+Settings (the gear), then **Debugging mode**. While it is on, Floorplan records every question and answer, live updates, commands other apps send to the robots, what was tapped to start or change something, connection changes and crashes. **Share the record** puts the current state of every robot on top. Passwords, tokens, emails, ids, Wi-Fi details and map drawings never reach the file.
+
+With USB debugging on, a computer can read it as it grows: `adb pull /sdcard/Android/data/app.floorplan/files/debug`.
+
 ## Publish an update
 
 Installed apps look at this repository's latest GitHub release, twice a day at most, and offer it when its tag is a higher version than their own.
@@ -46,7 +52,9 @@ Every release must be signed with the same key. Android refuses the update other
 
 - Pairing. The messages follow ECOVACS HOME 3.18.0; the emulator joins a real Wi-Fi network through Android, but the robot at the other end is simulated.
 - Edge deep clean during a room or zone clean. The app turns it on and reads it back before starting; the firmware may still ignore it.
-- Schedule edits, and renaming, splitting and merging rooms. Command shapes come from the official app's code for sibling models.
+- Whether a schedule made here runs. Adding, moving and deleting one was confirmed on a T20 Omni, and ECOVACS HOME lists it too.
+- Renaming, splitting and merging rooms. Command shapes come from the official app's code for sibling models.
+- Scenarios on a T20 Omni: it answers none of the known ways to list them, and schedules them as `sceneClean`, not `qcClean`.
 - Setting a new password. The real server accepts the form of all three requests and refuses made-up details; nobody has yet finished a reset with a real emailed code.
 - Scenarios, several zones in one clean, settings per room, carpets, hot-water washing, voices and firmware updates. The messages follow the official app and the open-source libraries.
 - Housekeeper, send to a spot, mop washing and drying, and the T20 history service.

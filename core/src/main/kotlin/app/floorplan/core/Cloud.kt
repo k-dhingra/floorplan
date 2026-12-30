@@ -67,7 +67,7 @@ internal fun sign(params: Map<String, String>, extra: Map<String, String>, key: 
 }
 
 /** HTTPS calls: account login, device list, robot commands and history. */
-internal class Cloud(private val at: Endpoints, private val deviceId: String, country: String, private val clock: () -> Long, private val http: OkHttpClient) {
+internal class Cloud(private val at: Endpoints, private val deviceId: String, country: String, private val clock: () -> Long, private val http: OkHttpClient, private val log: DebugLog? = null) {
     private val country = ecovacsCountry(country)
     private val china = this.country == "CN"
     private val meta = mapOf(
@@ -168,6 +168,7 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         "iot/devmanager.do",
         obj("cmdName" to name, "payload" to payload(args), "payloadType" to "j", "td" to "q", "toId" to to.did, "toRes" to to.resource, "toType" to to.clazz),
         who, mapOf("mid" to to.clazz, "did" to to.did, "td" to "q", "u" to who.userId, "cv" to "1.67.3", "t" to "a", "av" to "1.3.1"),
+        about = asked(to, name, args),
     )
 
     /** Numbered commands, used by the NEO 2.0 family. An empty reply is a bare acknowledgement. */
@@ -181,7 +182,7 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         val body = obj("header" to obj("channel" to "Android", "m" to "request", "pri" to 1, "reqid" to id.take(6), "ts" to clock().toString(), "tzc" to "UTC", "tzm" to 0, "ver" to "0.0.50"), "body" to obj("data" to data))
         return call(
             Request.Builder().url(url).header("Authorization", "Bearer ${who.token}").header("X-Eco-Request-Id", id)
-                .post(body.toString().toRequestBody("application/octet-stream".toMediaType())).build(), emptyAllowed = true,
+                .post(body.toString().toRequestBody("application/octet-stream".toMediaType())).build(), emptyAllowed = true, about = asked(to, topic, data),
         )
     }
 
@@ -277,14 +278,19 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         if (args != null) putJsonObject("body") { put("data", args) }
     }
 
-    private suspend fun post(path: String, body: JsonObject, who: PortalLogin? = null, query: Map<String, String> = emptyMap(), headers: Map<String, String> = emptyMap()): JsonObject {
+    private suspend fun post(path: String, body: JsonObject, who: PortalLogin? = null, query: Map<String, String> = emptyMap(), headers: Map<String, String> = emptyMap(), about: Asked? = null): JsonObject {
         val url = "${at.portal}/api/$path".toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val full = if (who == null) body else JsonObject(body + ("auth" to obj("with" to "users", "userid" to who.userId, "realm" to "ecouser.net", "token" to who.token, "resource" to deviceId)))
         return call(
             Request.Builder().url(url).header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 5.1.1; A5010 Build/LMY48Z)").apply { headers.forEach { (k, v) -> header(k, v) } }
                 .post(full.toString().toRequestBody("application/json".toMediaType())).build(),
+            about = about ?: Asked("Ecovacs", listOfNotNull(path, body.text("todo") ?: body.text("td")).joinToString(" ")),
         )
     }
+
+    /** What a request is called in the debugging record. The address itself holds ids and tokens. */
+    private class Asked(val whom: String, val what: String, /** Set for a robot, whose whole answer is worth keeping. */ val name: String? = null)
+    private fun asked(to: Device, name: String, data: JsonElement?) = if (log?.on == true) Asked(DebugLog.tag(to.did, to.clazz), name + DebugLog.said(name, data), name) else null
 
     private fun account(data: JsonElement) = (data.text("uid") ?: throw IOException("No uid")) to (data.text("accessToken") ?: throw IOException("No token"))
 
@@ -296,7 +302,7 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
 
     private suspend fun auth(url: String, params: Map<String, String>): JsonElement {
         val full = url.toHttpUrl().newBuilder().apply { params.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
-        val r = call(Request.Builder().url(full).get().build())
+        val r = call(Request.Builder().url(full).get().build(), about = Asked("Ecovacs", url.split('/').takeLast(2).joinToString("/")))
         return when (val code = r.text("code")) {
             "0000" -> r["data"] ?: JsonNull
             "1013" -> throw NeedsDeviceCode()
@@ -312,11 +318,12 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
         return Base64.getEncoder().encodeToString(Cipher.getInstance("RSA/ECB/PKCS1Padding").run { init(Cipher.ENCRYPT_MODE, rsa); doFinal(text.toByteArray()) })
     }
 
-    private suspend fun call(request: Request, emptyAllowed: Boolean = false): JsonObject = suspendCancellableCoroutine { wait ->
-        val call = http.newCall(request)
+    private suspend fun call(request: Request, emptyAllowed: Boolean = false, about: Asked? = null): JsonObject = suspendCancellableCoroutine { wait ->
+        val call = http.newCall(request); val began = System.nanoTime()
+        fun note(answer: () -> String) { log?.note("ask") { "${about?.whom ?: "Ecovacs"} ${about?.what ?: request.url.pathSegments.takeLast(2).joinToString("/")} -> ${answer()} [${(System.nanoTime() - began) / 1_000_000} ms]" } }
         wait.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) { if (wait.isActive) wait.resumeWithException(e) }
+            override fun onFailure(call: Call, e: IOException) { note { if (wait.isActive) "${e.javaClass.simpleName}, ${e.message}" else "no longer wanted" }; if (wait.isActive) wait.resumeWithException(e) }
             override fun onResponse(call: Call, response: Response) {
                 val result = runCatching {
                     response.use {
@@ -326,11 +333,17 @@ internal class Cloud(private val at: Endpoints, private val deviceId: String, co
                         else json.parseToJsonElement(text) as? JsonObject ?: throw IOException("Unexpected reply")
                     }
                 }
+                note { result.fold({ answer(it, about?.name) }) { e -> "${e.javaClass.simpleName}, ${e.message}" } }
                 // A malformed body is the service misbehaving, the same as any other failed call.
                 if (wait.isActive) result.fold(wait::resume) { e -> wait.resumeWithException(e as? IOException ?: IOException("Unreadable reply", e)) }
             }
         })
     }
+
+    /** A robot's answer whole. Of Ecovacs' own only the verdict, because the rest is about the account. */
+    private fun answer(r: JsonObject, name: String?): String =
+        if (name == null) JsonObject(r.filterKeys { it in listOf("ret", "result", "code", "errno", "error", "msg") }).toString()
+        else ((r["resp"] as? JsonObject)?.get("body") ?: r["body"])?.let { DebugLog.said(name, it).trim() } ?: DebugLog.said(name, r).trim().ifEmpty { "nothing" }
 
     companion object {
         fun client(): OkHttpClient = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).callTimeout(25, TimeUnit.SECONDS).build()

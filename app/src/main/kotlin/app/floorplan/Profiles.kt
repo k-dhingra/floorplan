@@ -3,6 +3,7 @@ package app.floorplan
 import android.content.Context
 import androidx.core.content.edit
 import app.floorplan.core.CleanLog
+import app.floorplan.core.DebugLog
 import app.floorplan.core.EcovacsService
 import app.floorplan.core.Endpoints
 import app.floorplan.core.Robot
@@ -36,7 +37,7 @@ val Session.email get() = when (this) {
  * Every signed-in account keeps its own connection, so switching is instant and alerts arrive for all of them.
  * A profile's id is also the preference its login is sealed under. The first one is plain "sealed", as before profiles existed.
  */
-class Profiles(context: Context, private val endpoints: (String) -> Endpoints, private val scope: CoroutineScope) {
+class Profiles(context: Context, private val endpoints: (String) -> Endpoints, private val scope: CoroutineScope, private val log: DebugLog) {
     data class Now(val all: List<Profile>, val current: Profile) {
         /** Signing in to one more, with others to go back to. */
         val adding get() = all.isNotEmpty() && current !in all
@@ -103,7 +104,7 @@ class Profiles(context: Context, private val endpoints: (String) -> Endpoints, p
 
     private fun serve(id: String): RobotService {
         val store = KeystoreCredentials(prefs, id) { prefs.all.keys.filter { it.startsWith(FIRST) && it != id } }
-        return EcovacsService(store, endpoints, scope, cleans = cleans, lastMaps = lastMaps, memory = memory)
+        return EcovacsService(store, endpoints, scope, cleans = cleans, lastMaps = lastMaps, memory = memory, log = log)
     }
 
     /** Lists a profile once it has signed in, and drops it once it has signed out. */

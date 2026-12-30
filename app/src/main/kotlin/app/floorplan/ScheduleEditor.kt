@@ -18,16 +18,18 @@ import kotlinx.coroutines.launch
 val dayNames = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 /** What it cleans when that isn't the whole home or chosen rooms, by name when the robot lists it as a scenario. */
-fun Robot.otherClean(s: Schedule): String? = s.other?.let { o -> state.scenarios.firstOrNull { it.id == o.value }?.name ?: o.name?.ifBlank { null } ?: if (o.kind.isEmpty()) "Doesn't say what to clean" else "Set in ECOVACS HOME" }
+fun Robot.otherClean(s: Schedule): String? = s.other?.let { o -> state.scenarios.firstOrNull { it.id == o.value }?.name ?: o.name?.ifBlank { null } ?: if (o.kind.isEmpty()) "Doesn't say what to clean" else if (o.kind == "sceneClean") "A scenario from ECOVACS HOME" else "Set in ECOVACS HOME" }
 
 /** Why the robot won't run it, or null when it will. */
-fun Schedule.trouble() = when (invalid) {
-    null -> null
+fun Robot.trouble(s: Schedule) = when (s.invalid) {
+    // Seen on a T20: one of these was all the robot listed, and the others came back once it was deleted.
+    null -> if (s.other?.kind?.isEmpty() == true) "Won't run, and may be hiding your other schedules. Delete it."
+        else if (s.mapId != null && state.maps.isNotEmpty() && state.maps.none { it.id == s.mapId }) "Won't run: the robot no longer has its map." else null
     Schedule.Invalid.OtherMap -> "Won't run: its map isn't the one in use."
     Schedule.Invalid.RoomsChanged -> "Won't run: its rooms have changed. Choose them again."
     Schedule.Invalid.ScenarioChanged -> "Won't run: its scenario has changed. Choose it again."
     Schedule.Invalid.AdvancedModeOff -> "Won't run: advanced mode is off."
-    Schedule.Invalid.Unknown -> "The robot marks this as not valid (code $state)."
+    Schedule.Invalid.Unknown -> "The robot marks this as not valid (code ${s.state})."
 }
 
 /** Everything needed to work out why a schedule won't save. */
@@ -99,7 +101,7 @@ fun ScheduleEditor(robot: Robot, start: Schedule, onClose: () -> Unit) {
                     if (other != null && draft.other == start.other && robot.scenarios().none { it.id == start.other?.value }) Text("Now set to $other, which isn't among this map's scenarios.", style = Type.small)
                 }
             }
-            start.trouble()?.let { Problem(it) }
+            robot.trouble(start)?.let { Problem(it) }
             if (some && !fixed) {
                 fun toggle(id: Int) { draft = draft.copy(roomIds = if (id in draft.roomIds) draft.roomIds - id else draft.roomIds + id) }
                 robot.map?.let { map ->

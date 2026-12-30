@@ -377,6 +377,21 @@ def a_schedule_that_wont_save_or_run_explains_itself():
     tap_at(*reach("Add schedule").middle); wait("New schedule"); tap_at(*reach("Save schedule").middle); wait("Copy schedule details", 30); cloud(f"sched-style/{T20}/usual"); assert find("isn't in its list", exact=False), words(); shot("schedule-refused"); back(); back(); wait("Map tools")
 
 @test
+def a_broken_schedule_hiding_the_others_says_so():
+    cloud(f"broken-sched/{T20}"); launch(); wait("Map tools", 20); settings(); reach("18:45"); wait("may be hiding your other schedules", exact=False); assert not find("10:30"), words(); shot("schedule-broken")
+    tap("18:45"); wait("Edit schedule"); shot("schedule-broken-open"); tap_at(*reach("Delete schedule").middle); wait("10:30", 30); back(); wait("Map tools")
+
+@test
+def debugging_records_and_shares():
+    go_home(); tap("Settings"); wait("Profiles"); n = reach("Debugging mode"); assert not find("Share the record"), words(); shot("debug-off"); tap_at(*n.middle); reach("Share the record"); reach("Note a problem", up=True)
+    tap("Note a problem"); wait("What went wrong?"); tap("Note"); type_in("schedule"); shot("debug-note"); tap("Save"); time.sleep(3); reach("Share the record"); shot("debug-on")
+    launch(); wait("Map tools", 20); home = adb("shell", "ls", f"/sdcard/Android/data/{APP}/files/debug"); assert "debug.log" in home, home
+    text = adb("shell", "cat", f"/sdcard/Android/data/{APP}/files/debug/debug.log"); assert "NOTE    schedule" in text and "started. Floorplan" in text and "getSched_V2" in text, text[-2000:]
+    assert "test@example.com" not in text and "t20-0001" not in text, "private details in the record"
+    go_home(); tap("Settings"); wait("Profiles"); tap_at(*reach("Share the record").middle); wait("floorplan-debug-", 20, exact=False); shot("debug-share"); back(); time.sleep(1)
+    tap_at(*reach("Delete the record").middle); wait("Delete the record?"); shot("debug-delete"); tap("Delete"); time.sleep(1); tap_at(*reach("Debugging mode", up=True).middle); time.sleep(3); back(); pick("T20 Omni")
+
+@test
 def scenarios_are_named_on_the_main_screen():
     clear_rooms(); tap("scenarios", exact=True); wait("Weeknight"); shot("scenario-direct"); tap("Weeknight"); wait("Start Weeknight"); aim(); tap("Whole home"); wait("Clean whole home")
 

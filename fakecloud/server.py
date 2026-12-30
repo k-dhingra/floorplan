@@ -194,6 +194,7 @@ class Bot:
     def do_getSched_V2(self, data):
         if not self.new_sched: return (*UNSUPPORTED, None)
         assert data in ({"type": 1}, {"type": 0}), data  # 0 is what the official app's voice assistant asks.
+        if any("jsonStr" not in x["content"] for x in self.sched_told()): return self.ok(self.sched_told())
         return self.ok([x | {"content": {"name": x["content"]["name"], "jsonStr": json.dumps(self.nest(json.loads(x["content"]["jsonStr"])))}} for x in self.sched_told() if data["type"] == 0 or self.sched_style != "typed" or "qcClean" not in x["content"]["jsonStr"]])
 
     def sched_told(self):
@@ -204,7 +205,9 @@ class Bot:
             x = x | {"content": x["content"] | {"jsonStr": json.dumps(what)}}
             return x | {"repeat": ""} if self.sched_style == "blank-once" and x["repeat"] == "0000000" else x
         if self.sched_style == "late" and self.sched_before and time.time() < self.sched_before[0]: return self.sched_before[1]
-        return [told(x) for x in self.sched]
+        # Seen on a real T20: an entry without instructions is all it lists until that one is deleted.
+        broken = [x for x in self.sched if "jsonStr" not in x["content"]]
+        return broken or [told(x) for x in self.sched]
 
     @staticmethod
     def nest(what):
@@ -224,7 +227,7 @@ class Bot:
 
     def do_setSched(self, data): return (*UNSUPPORTED, None) if self.new_sched else self.save_sched(data)
     def save_sched(self, data):
-        data = dict(data); act = data.pop("act"); json.loads(data["content"]["jsonStr"])
+        data = dict(data); act = data.pop("act"); act == "del" or json.loads(data["content"]["jsonStr"])
         if self.sched_style == "ignored": return self.ok()
         self.sched_before = time.time() + 4, list(self.sched)
         self.sched = [x for x in self.sched if x["sid"] != data["sid"]] + ([] if act == "del" else [data])
@@ -723,6 +726,7 @@ class Cloud:
         elif part[0] == "scene-sched":  # A scenario scheduled in ECOVACS HOME, in the form captured from an X8.
             b = self.bots[part[1]]; b.sched.append({"sid": "9", "enable": 1, "repeat": "0111110", "hour": 20, "minute": 15, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": json.dumps({"type": "qcClean", "content": "5773", "name": "Weeknight"})}})
         elif part[0] == "odd-sched": b = self.bots[part[1]]; b.sched.append({"sid": "8", "enable": 0, "repeat": "0000000", "hour": 18, "minute": 45, "mid": b.home.map_id, "trigger": "app", "content": {"name": "clean", "jsonStr": "{}"}})
+        elif part[0] == "broken-sched": b = self.bots[part[1]]; b.sched.append({"enable": 0, "trigger": "app", "sid": "aB3dE6gH", "state": 0, "repeat": "0000000", "hour": 18, "minute": 45, "mid": "999888777", "mapNickName": "", "index": -1, "content": {"name": "clean"}})
         elif part[0] == "sched-state": next(x for x in self.bots[part[1]].sched if x["sid"] == part[2])["state"] = int(part[3])
         elif part[0] == "scene-style": self.bots[part[1]].scene_style = part[2]
         elif part[0] == "sched-style": self.bots[part[1]].sched_style = part[2]

@@ -51,6 +51,7 @@ class EcovacsService(
     /** The last good map of each robot, so a lost answer or a restart never leaves a blank screen. */
     private val lastMaps: CleanLog? = null,
     private val memory: RobotMemory? = null,
+    private val log: DebugLog? = null,
 ) : RobotService {
     /** Everything mutable below is touched only on this dispatcher. */
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[kotlinx.coroutines.Job]) + Dispatchers.Default.limitedParallelism(1))
@@ -59,6 +60,20 @@ class EcovacsService(
     override val session = MutableStateFlow<Session>(Session.Restoring)
     override val link = MutableStateFlow<Link>(Link.Idle)
     override val robots = MutableStateFlow<List<Robot>>(emptyList())
+
+    init {
+        if (log != null) {
+            scope.launch { session.collect { log.note("account") { it.javaClass.simpleName } } }
+            scope.launch { link.collect { log.note("link") { it.javaClass.simpleName + ((it as? Link.Retrying)?.let { r -> ", attempt ${r.attempt}" } ?: "") } } }
+            scope.launch {
+                val before = HashMap<String, String>()
+                robots.collect { all -> all.forEach { r ->
+                    val now = r.state.run { "$reach, $activity, map ${r.map?.id}${mapUnread?.let { " unread: $it" } ?: ""}${fault?.let { ", fault ${it.code}" } ?: ""}" }
+                    if (before.put(r.id.did, now) != now) log.note("robot") { "${DebugLog.tag(r.id.did, r.deviceClass)} is $now" }
+                } }
+            }
+        }
+    }
 
     private var saved: SavedLogin? = null
     private var cloud: Cloud? = null
@@ -144,12 +159,12 @@ class EcovacsService(
         val login = store.load()
         if (login == null) { session.value = Session.SignedOut; return@on }
         recall(login.uid)
-        adopt(login, Cloud(endpoints(login.country), store.deviceId(), login.country, clock, http))
+        adopt(login, Cloud(endpoints(login.country), store.deviceId(), login.country, clock, http, log))
     }
 
     override suspend fun signIn(email: String, password: String, country: String): Outcome = on {
         if (!online) return@on Outcome.Failed(Outcome.Reason.NoNetwork, "")
-        val target = Cloud(endpoints(country), store.deviceId(), country, clock, http)
+        val target = Cloud(endpoints(country), store.deviceId(), country, clock, http, log)
         login {
             try {
                 finish(target, email, country, target.login(email, password))
@@ -178,7 +193,7 @@ class EcovacsService(
 
     override suspend fun sendResetCode(email: String, country: String): Outcome = on {
         if (!online) return@on Outcome.Failed(Outcome.Reason.NoNetwork, "")
-        val next = Reset(Cloud(endpoints(country), store.deviceId(), country, clock, http), email)
+        val next = Reset(Cloud(endpoints(country), store.deviceId(), country, clock, http, log), email)
         login { next.cloud.sendResetCode(email); reset = next }
     }
 
@@ -269,12 +284,12 @@ class EcovacsService(
                     dropLive()
                     try {
                         live = LiveUpdates.open(endpoints(saved!!.country), who, store.deviceId(), units.values.map { it.device },
-                            onMessage = { topic, body -> scope.launch { received(topic, body) } }, onLost = { wake.trySend(Unit) })
-                        liveFailures = 0
+                            onMessage = { topic, body -> scope.launch { received(topic, body) } }, onLost = { log?.note("live") { "lost" }; wake.trySend(Unit) })
+                        liveFailures = 0; log?.note("live") { "connected" }
                         // Whatever changed before the connection was up went unheard.
                         units.values.forEach { u -> scope.launch { u.reading?.takeIf { it.isActive }?.let { it.join(); if (!u.numbered) stateReads.take(3).forEach { r -> u.gate.withPermit { ask(u, r) } } } ?: catchUp(u) } }
                     } catch (e: CancellationException) { throw e
-                    } catch (_: Exception) { liveRetryAt = clock() + backoff(++liveFailures) }
+                    } catch (e: Exception) { liveRetryAt = clock() + backoff(++liveFailures); log?.note("live") { "couldn't connect: $e" } }
                 }
                 if (!ask && live?.connected != true) units.values.forEach { u -> if (u.numbered) { readStatus(u); if (u.isOut) readNumberedMap(u) } else { stateReads.forEach { ask(u, it) }; if (u.isOut) ask(u, position) } }
                 else if (!ask) units.values.filter { it.state.reach == Reach.Offline }.forEach { if (it.numbered) readStatus(it) else ask(it, stateReads[0]) }
@@ -292,6 +307,7 @@ class EcovacsService(
                 saved?.let { session.value = Session.Expired(it.email, it.country) }
                 return
             } catch (e: Exception) {
+                log?.note("problem") { "connection: $e" }
                 dropLive()
                 if (e is PortalRefused) {
                     // A robot's question may have found out first and brought a new one already.
@@ -568,6 +584,7 @@ class EcovacsService(
      * hasn't been published whole, so the details people copy have to show it.
      */
     private fun overheard(u: RobotUnit, id: String, name: String, body: JsonObject?, reply: Boolean) {
+        log?.note("other") { "${DebugLog.tag(u.device.did, u.device.clazz)} ${if (reply) "answered another app's" else "was sent by another app:"} $name${DebugLog.said(name, body)}" }
         val about = name.contains("QuickCommand", true) || body.toString().let { "\"qcid\"" in it || "map-customize" in it }
         if (!reply) {
             if (!about) return
@@ -651,10 +668,13 @@ class EcovacsService(
         if (code != 0) return Outcome.Failed(if (code == 20003 || code == 20011) Outcome.Reason.Unsupported else Outcome.Reason.Rejected, fault(code)?.message ?: body.text("msg") ?: "code $code")
         // "OK" with nothing in it means the robot doesn't know the question. Taking it as a yes showed features that don't exist.
         if (name.startsWith("get") && !body["data"].present()) return unsupported
-        body["data"]?.let { runCatching { apply(u, name, it) } }
+        body["data"]?.let { runCatching { apply(u, name, it) }.onFailure { e -> unread(u, name, e) } }
         publish()
         return Outcome.Done
     }
+
+    /** An answer this app couldn't make sense of. Nothing on screen shows it. */
+    private fun unread(u: RobotUnit, name: String, e: Throwable) { log?.note("problem") { "${DebugLog.tag(u.device.did, u.device.clazz)} $name wasn't understood: ${e.stackTraceToString().lines().take(5).joinToString(" | ") { it.trim() }}" } }
 
     private suspend fun exchange(u: RobotUnit, name: String, args: JsonElement?): JsonObject {
         val who = token()
@@ -691,10 +711,12 @@ class EcovacsService(
             val u = units[part.getOrNull(3)] ?: return
             heard(u, message)
             val data = (message["body"] as? JsonObject)?.get("data")
+            // Its position comes every second and would push everything else out.
+            if (part[2] != "onPos") log?.note("live") { "${DebugLog.tag(u.device.did, u.device.clazz)} ${part[2]}${DebugLog.said(part[2], data ?: message["body"])}" }
             when (part[2]) {
-                "10000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { status(u, it) } } }
-                "30000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { numberedMap(u, it) } } }
-                else -> data?.let { runCatching { apply(u, part[2], it) } }
+                "10000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { status(u, it) }.onFailure { e -> unread(u, part[2], e) } } }
+                "30000" -> { u.numbered = true; (data as? JsonObject)?.let { runCatching { numberedMap(u, it) }.onFailure { e -> unread(u, part[2], e) } } }
+                else -> data?.let { runCatching { apply(u, part[2], it) }.onFailure { e -> unread(u, part[2], e) } }
             }
             publish()
         } else if (part.getOrNull(1) == "p2p" && part.size > 10) {
@@ -953,9 +975,28 @@ class EcovacsService(
 
     // ---- control ----
 
+    override suspend fun snapshot(): String = on {
+        val s = session.value
+        "Account: ${s.javaClass.simpleName}${(s as? Session.SignedIn)?.let { ", ${it.country}" } ?: ""}. Link: ${link.value.javaClass.simpleName}. Live updates: ${if (live?.connected == true) "on" else "off"}.\n" +
+            robots.value.joinToString("\n") { r -> units[r.id.did]?.let { u -> describe(r, u) }.orEmpty() }
+    }
+    private fun describe(r: Robot, u: RobotUnit) = listOf(
+        "${DebugLog.tag(r.id.did, r.deviceClass)} \"${r.name}\", ${r.model}, firmware ${r.state.firmware}, layout ${u.device.layout}",
+        "can: ${r.capabilities.sortedBy { it.name }.joinToString()}",
+        "said no to: ${u.absent.joinToString { it.name }}",
+        "now: ${r.state.reach}, ${r.state.activity}, battery ${r.state.battery}, charging ${r.state.charging}, fault ${r.state.fault}, map unread ${r.state.mapUnread}",
+        "settings: ${r.state.settings}",
+        "maps: ${r.state.maps}",
+        "rooms: ${r.map?.rooms.orEmpty().joinToString { "${it.id} ${it.name}" }}",
+        "schedules: ${r.state.schedulesRaw ?: r.state.schedulesUnread}",
+        "last schedule sent: ${r.state.scheduleSent}",
+        "scenarios: ${r.state.scenariosRaw}",
+        "scenarios overheard: ${r.state.scenariosHeard}",
+    ).joinToString("\n  ")
+
     override suspend fun refresh(robot: RobotId): Unit = on { units[robot.did]?.let { readAll(it); it.reading?.join() } }
 
-    override suspend fun clean(robot: RobotId, plan: CleanPlan): Outcome = with(robot) { u ->
+    override suspend fun clean(robot: RobotId, plan: CleanPlan): Outcome = with(robot, plan) { u ->
         if (u.numbered) return@with cleanNumbered(u, plan)
         val have = u.state.settings
         if (plan.selection is Selection.Zones && plan.selection.zones.size > 1 && Capability.SeveralZones !in u.has) return@with unsupported
@@ -1103,12 +1144,12 @@ class EcovacsService(
         return Outcome.Failed(Outcome.Reason.Rejected, "the maps didn't change.")
     }
 
-    override suspend fun goTo(robot: RobotId, point: Point): Outcome = with(robot) { u ->
+    override suspend fun goTo(robot: RobotId, point: Point): Outcome = with(robot, point) { u ->
         if (Capability.GoToPoint !in u.has) return@with unsupported
         send(u, "clean_V2", v2("start", "mapPoint", obj("total" to 0, "donotClean" to 0, "count" to 0, "value" to "${point.x.roundToInt()},${point.y.roundToInt()}"))).also { ask(u, stateReads[1]) }
     }
 
-    override suspend fun act(robot: RobotId, action: Action): Outcome = with(robot) { u ->
+    override suspend fun act(robot: RobotId, action: Action): Outcome = with(robot, action) { u ->
         if (u.numbered) return@with actNumbered(u, action)
         fun clean(act: String) = if (u.v2) "clean_V2" to v2(act, "") else "clean" to obj("act" to act)
         val needs = when (action) {
@@ -1140,7 +1181,7 @@ class EcovacsService(
         result
     }
 
-    override suspend fun change(robot: RobotId, change: Change): Outcome = with(robot) { u -> if (u.numbered) changeNumbered(u, change) else apply(u, change) }
+    override suspend fun change(robot: RobotId, change: Change): Outcome = with(robot, change) { u -> if (u.numbered) changeNumbered(u, change) else apply(u, change) }
 
     // ---- past cleans ----
 
@@ -1575,6 +1616,13 @@ class EcovacsService(
     }
 
     private suspend fun <T> on(work: suspend CoroutineScope.() -> T): T = withContext(scope.coroutineContext.minusKey(kotlinx.coroutines.Job), work)
+    /** [what] is what was asked for on screen, for the debugging record. */
+    private suspend fun with(id: RobotId, what: Any? = null, work: suspend (RobotUnit) -> Outcome): Outcome {
+        if (what == null || log?.on != true) return with(id, work)
+        val began = clock(); val tag = DebugLog.tag(id.did, units[id.did]?.device?.clazz.orEmpty())
+        log.note("you") { "$tag $what" }
+        return with(id, work).also { log.note("you") { "$tag ${what.javaClass.simpleName} ended: $it [${clock() - began} ms]" } }
+    }
     private suspend fun with(id: RobotId, work: suspend (RobotUnit) -> Outcome): Outcome = on {
         if (saved == null) Outcome.Failed(Outcome.Reason.NotSignedIn, "")
         else if (!online) Outcome.Failed(Outcome.Reason.NoNetwork, "")
